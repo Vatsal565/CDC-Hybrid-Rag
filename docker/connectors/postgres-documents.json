@@ -1,0 +1,20 @@
+{
+  "name": "postgres-documents",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "plugin.name": "pgoutput",
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "app",
+    "database.password": "app",
+    "database.dbname": "appdb",
+    "topic.prefix": "cdc",
+    "table.include.list": "public.documents",
+    "slot.name": "cdc_hybrid_rag",
+    "publication.autocreate.mode": "filtered",
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": "true",
+    "decimal.handling.mode": "double",
+    "time.precision.mode": "connect"
+  }
+}
