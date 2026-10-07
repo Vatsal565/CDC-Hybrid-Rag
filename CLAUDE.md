@@ -66,7 +66,9 @@ From `docs/implementation_plan.md` section 3:
 
 ## Conventions
 
-- Python 3.11+, ruff with line length 100. Kafka via `confluent-kafka`, API via FastAPI.
+- Python 3.11+ (local `.venv` is 3.13; CI runs 3.11), ruff with line length 100. Kafka via `confluent-kafka`, API via FastAPI.
+- Dev setup: `python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'`.
+- A PostToolUse hook (`.claude/hooks/ruff-python.sh`) runs `ruff format` and `ruff check --fix` on every Python file edited in the repo; problems ruff can't fix come back as hook errors to fix.
 - New settings go in `common/config.py` as env vars with defaults, and in `.env.example`.
 - `.env` is gitignored; never commit secrets (`ANTHROPIC_API_KEY`).
 
