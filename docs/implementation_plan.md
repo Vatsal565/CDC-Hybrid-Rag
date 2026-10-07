@@ -37,9 +37,16 @@ docs/
 ## 3. Key design decisions (the non-obvious parts)
 
 1. **Document model.** Table `documents(id, tenant_id, title, body, acl_principals text[], updated_at, ...)`. Chunking: split `body` into chunks; chunk id = `{doc_id}:{chunk_no}`. Metadata on every chunk: `tenant_id`, `acl` (list of user/group ids), `updated_at`, `doc_id`.
-2. **Idempotency and ordering.** Kafka key = primary key, so per-row order holds. Use the Debezium source LSN as the version: OpenSearch `version_type=external`, and Qdrant payload `lsn` checked on upsert. Replays and duplicates become no-ops.
-3. **Deletes and updates.** Delete/tombstone removes all chunks of `doc_id` from both stores (delete-by-filter on `doc_id`). Update deletes stale chunks first, then upserts the new set, so shrinking documents leave no orphans.
-4. **Both-index consistency.** Write to both stores, commit the Kafka offset only after both succeed. A failure in either goes to retry (bounded, backoff), then to the DLT with the error and original payload.
+2. **Idempotency and ordering.** Kafka key = primary key, so events for one row arrive in order on the main topic. That stops holding once the DLT is involved: a failed event is parked while later events for the same row go through, and a DLT replay delivers the older event afterwards. Per-chunk index versioning can't catch this (the chunk delete in #3 isn't versioned, and nothing remembers a deleted document's version), so every write is guarded by a per-document version:
+   - **Version = Debezium `source.lsn`.** Per row it increases in commit order (row locks serialize writers). LSNs are only comparable within one Postgres cluster, so a rebuilt database means a full reindex.
+   - **Version store.** A small `doc_versions` index in OpenSearch, one record per `doc_id`: `{lsn, deleted, indexed_at}`. A delete sets `deleted: true` instead of removing the record, so its LSN survives (OpenSearch forgets a truly deleted document's version after `index.gc_deletes`, 60s by default).
+   - **Check first, record last.** For each event, read the stored version (batched with `mget` per poll). If `incoming lsn <= stored lsn`, skip it as stale or duplicate and count it in a metric. Otherwise apply it to both stores, then write the version record. Recording last means a crash midway leaves the old version, so redelivery reprocesses the event instead of skipping it.
+   - **One writer per document.** Only the indexer writes to the stores. The `dlt_replayer` republishes the original key and value bytes to the main topic (same key, same partition), so a replayed event passes through the same version check and never races the indexer on one document.
+3. **Deletes and updates.** Every chunk carries its event's `lsn` in metadata.
+   - **Insert / update / snapshot read:** after the version check passes, upsert the new chunk set, then delete-by-filter `doc_id = X AND lsn < incoming` in both stores. Upserting first keeps the document searchable during an update; the filtered delete removes chunks left over from a longer previous version.
+   - **Delete:** act on the `op=d` event, which carries the LSN: delete-by-filter `doc_id = X` in both stores, then record `{lsn, deleted: true}`. Ignore the null-value tombstone that follows it; it exists for Kafka log compaction and has no LSN.
+   - **Result:** an older event replayed after a newer one, including an old insert replayed after a delete, is skipped by the version check, so it can't wipe newer chunks or bring a deleted document back.
+4. **Both-index consistency.** Write to both stores, then the version record; commit the Kafka offset only after all three succeed. A failure in any goes to retry (bounded, backoff), then to the DLT with the error and original payload.
 5. **Query-time security.** `tenant_id` filter is mandatory and injected server-side from the auth context, never taken from the request body. ACL filter is `acl contains any(user + groups)`. The same filter object is applied to both OpenSearch and Qdrant. Over-fetch, then filter-in-query, never post-filter.
 6. **Hybrid fusion.** Run both searches in parallel, top-N each (N=50), RRF with k=60, take top 20 -> reranker -> top 5 -> LLM.
 7. **Freshness metric.** `freshness = indexed_at - source.ts_ms` (from the Debezium envelope), recorded as a Prometheus histogram. A synthetic canary row written every 10s gives an end-to-end commit-to-searchable probe.
@@ -57,14 +64,15 @@ Each phase ends in something runnable and a check we can both verify.
 
 ### Phase 1 - Indexing worker (core pipeline)
 - Consumer with manual commits; decode Avro; route on `op` (c/u/r/d).
-- Chunk -> embed (batched) -> upsert to OpenSearch and Qdrant with metadata; delete handling; LSN versioning.
+- Chunk -> embed (batched) -> upsert to OpenSearch and Qdrant with metadata; delete handling; version check against `doc_versions` (decisions #2, #3).
 - Initial snapshot (`op=r`) path works the same as inserts.
-- **Done when:** insert/update/delete in Postgres is reflected in both indexes; replaying a topic produces identical state.
+- **Done when:** insert/update/delete in Postgres is reflected in both indexes; replaying a topic produces identical state; feeding an older event after a newer one for the same row leaves the newer state.
 
 ### Phase 2 - Reliability: DLT, retries, schema evolution
 - Retry with backoff, then DLT (`<topic>.dlt`) with headers (error, attempt, original offset).
-- `dlt_replayer` CLI.
+- `dlt_replayer` CLI: republishes DLT events to the main topic with their original key; never writes to the stores itself (decision #2).
 - Poison-event, schema-change, and index-outage tests (stop Qdrant, write rows, restart, verify catch-up with no loss).
+- Stale-replay tests: (a) park an update in the DLT, apply a newer update, replay -> newer state survives; (b) park an insert, delete the row, replay -> document stays deleted.
 - **Done when:** the "failed events recoverable from DLQ, no data loss" goal passes as an automated test.
 
 ### Phase 3 - Query API and hybrid retrieval
