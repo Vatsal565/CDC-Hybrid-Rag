@@ -17,7 +17,7 @@ make topics    # expect cdc.public.documents
 
 | Service | URL |
 |---|---|
-| Postgres | localhost:5432 (app/app, db `appdb`) |
+| Postgres | localhost:5433 (app/app, db `appdb`; host port set by `POSTGRES_HOST_PORT`) |
 | Kafka | localhost:9092 |
 | Schema Registry | http://localhost:8081 |
 | Kafka Connect | http://localhost:8083 |

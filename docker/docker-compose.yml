@@ -12,7 +12,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       POSTGRES_DB: ${POSTGRES_DB:-appdb}
-    ports: ["5432:5432"]
+    ports: ["${POSTGRES_HOST_PORT:-5433}:5432"]   # 5433 on the host: 5432 is often taken by a local Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
