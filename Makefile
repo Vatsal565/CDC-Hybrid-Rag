@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register seed topics logs lint test
+.PHONY: up down reset register seed topics logs lint test smoke
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -22,3 +22,5 @@ lint:
 	ruff check .
 test:
 	pytest
+smoke:     ## insert/update/delete a row and verify the CDC events in Kafka
+	python scripts/smoke.py

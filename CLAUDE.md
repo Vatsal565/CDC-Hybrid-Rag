@@ -20,6 +20,7 @@ Run from the repo root.
 | `make register` | Re-register the connector from `docker/connectors/*.json` |
 | `make logs` | Follow container logs |
 | `make lint` / `make test` | `ruff check .` / `pytest` (activate `.venv` first) |
+| `make smoke` or `/smoke` | End-to-end CDC check: insert/update/delete a row, verify the Debezium events in Kafka and their latency (`scripts/smoke.py`) |
 | `make reset` | **Destructive:** wipes all volumes. Ask before running. |
 
 Compose commands outside make: `docker compose -f docker/docker-compose.yml --env-file .env <cmd>`.
