@@ -59,8 +59,8 @@ Each line below is the rest of a compose command; prefix it as above.
 ## Known failure modes
 
 1. **Port 5432 conflict.** A native PostgreSQL 18 holds 5432; the container uses 5433. If a service sits in `Created`, look for a host port conflict first.
-2. **Fragile health checks.** `retries: 2` at 10s with no `start_period`. A slow cold start marks Kafka or Postgres unhealthy, and dependent services then fail to start.
-3. **`make up` hangs** if Connect never answers: its wait loop has no timeout.
+2. **Unhealthy on start.** Health checks allow a 30s `start_period` plus 5 retries at 10s. A service still unhealthy after that is genuinely broken: read its logs.
+3. **`make up` fails after 180s** if Kafka Connect never answers. Check the `connect` container's logs (plugin loading, Kafka or Schema Registry unreachable).
 4. **Schema changes not applied.** `db/schema.sql` runs only when the `pgdata` volume is first initialised.
 5. **Topic missing.** `cdc.public.documents` doesn't exist until the first row is captured, so an empty table means no topic. Broker auto-create is on, so consuming a missing topic creates it (1 partition). That's harmless today but would pre-empt any partition count set later, so check with `kafka-topics --list` before consuming.
 6. **WAL growth.** An inactive or lagging slot retains WAL and grows disk usage.

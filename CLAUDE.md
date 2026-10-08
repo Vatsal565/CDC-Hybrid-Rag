@@ -76,7 +76,7 @@ From `docs/implementation_plan.md` section 3:
 ## Gotchas
 
 - The shell is zsh: quote URLs containing `?`, and don't store commands in variables (no word splitting).
-- `make up` loops forever if Kafka Connect never answers; check `docker compose ... ps -a`.
-- Health checks have `retries: 2` and no `start_period`, so a slow cold start can mark Kafka or Postgres unhealthy.
+- `make up` gives Kafka Connect 180s to answer, then fails; check `docker compose ... ps -a`.
+- Kafka keeps its data in the `kafkadata` volume, so topics and Connect offsets survive `make down`; only `make reset` wipes them.
 - Broker auto-create is on: consuming a topic that doesn't exist yet creates it with 1 partition.
 - Never stop or reconfigure the native PostgreSQL 18 (`/Library/PostgreSQL/18`) without asking.

@@ -3,7 +3,8 @@ name: cdc-hybrid-rag
 x-healthcheck-defaults: &hc
   interval: 10s
   timeout: 5s
-  retries: 2
+  retries: 5
+  start_period: 30s   # failures during a cold start don't count toward retries
 
 services:
   postgres:
@@ -37,6 +38,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
     ports: ["9092:9092"]
+    volumes: [kafkadata:/var/lib/kafka/data]   # keeps topics and Connect offsets across restarts
     healthcheck:
       test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server kafka:29092 >/dev/null 2>&1"]
       <<: *hc
@@ -122,6 +124,7 @@ services:
 
 volumes:
   pgdata:
+  kafkadata:
   osdata:
   qdrantdata:
   grafanadata:

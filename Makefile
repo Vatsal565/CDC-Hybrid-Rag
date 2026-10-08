@@ -4,7 +4,12 @@ COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
-	@until curl -sf http://localhost:8083/connectors >/dev/null; do sleep 3; done
+	@echo "waiting for Kafka Connect (up to 180s)..."; \
+	for i in $$(seq 1 60); do \
+	  curl -sf http://localhost:8083/connectors >/dev/null && break; \
+	  if [ $$i -eq 60 ]; then echo "Kafka Connect not ready; check: $(COMPOSE) ps -a"; exit 1; fi; \
+	  sleep 3; \
+	done
 	./scripts/register-connector.sh
 down:
 	$(COMPOSE) down
