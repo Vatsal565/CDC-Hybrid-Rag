@@ -13,6 +13,7 @@
       "Bash(make test)",
       "Bash(make smoke)",
       "Bash(.venv/bin/python scripts/smoke.py*)",
+      "Bash(.venv/bin/python scripts/load_herb.py*)",
       "Bash(docker compose -f docker/docker-compose.yml --env-file .env ps*)",
       "Bash(docker compose -f docker/docker-compose.yml --env-file .env logs *)",
       "Bash(docker compose -f docker/docker-compose.yml --env-file .env config*)",

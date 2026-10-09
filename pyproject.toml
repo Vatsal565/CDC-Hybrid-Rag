@@ -5,6 +5,7 @@ description = "Real-time CDC-driven hybrid search & RAG platform"
 requires-python = ">=3.11"
 dependencies = [
   "confluent-kafka[avro,schemaregistry]>=2.5",
+  "psycopg[binary]>=3.2",
   "opensearch-py>=2.6",
   "qdrant-client>=1.11",
   "sentence-transformers>=3.0",

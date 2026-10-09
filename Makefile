@@ -19,8 +19,8 @@ register:
 	./scripts/register-connector.sh
 migrate:   ## apply db/schema.sql to the running database (idempotent)
 	$(COMPOSE) exec -T postgres sh -c 'psql -q -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' < db/schema.sql
-seed:
-	./scripts/seed.sh
+seed: migrate   ## load the HERB dataset (downloads it on first run; safe to re-run)
+	python scripts/load_herb.py
 topics:
 	$(COMPOSE) exec kafka kafka-topics --bootstrap-server kafka:29092 --list
 logs:
