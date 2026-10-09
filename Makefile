@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register seed topics logs lint test smoke
+.PHONY: up down reset register migrate seed topics logs lint test smoke
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -17,6 +17,8 @@ reset:     ## wipe all volumes
 	$(COMPOSE) down -v
 register:
 	./scripts/register-connector.sh
+migrate:   ## apply db/schema.sql to the running database (idempotent)
+	$(COMPOSE) exec -T postgres sh -c 'psql -q -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' < db/schema.sql
 seed:
 	./scripts/seed.sh
 topics:

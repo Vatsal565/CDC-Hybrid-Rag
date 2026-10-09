@@ -1,4 +1,6 @@
 -- Source table. tenant_id + acl_principals drive query-time filtering.
+-- Safe to re-run (make migrate): every statement is idempotent, and ADD COLUMN IF NOT EXISTS
+-- upgrades databases created before a column existed.
 CREATE TABLE IF NOT EXISTS documents (
     id              BIGSERIAL PRIMARY KEY,
     tenant_id       TEXT        NOT NULL,
@@ -9,7 +11,12 @@ CREATE TABLE IF NOT EXISTS documents (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Where a row came from, e.g. ('slack', 'CoachForce/20260408-0-6436b'); maps eval gold ids to rows.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS source_type TEXT;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS source_id   TEXT;
+
 CREATE INDEX IF NOT EXISTS documents_tenant_idx ON documents (tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS documents_source_uidx ON documents (source_type, source_id);
 
 -- Full old row on UPDATE/DELETE; avoids missing TOASTed text columns in CDC events.
 ALTER TABLE documents REPLICA IDENTITY FULL;

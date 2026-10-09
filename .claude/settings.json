@@ -7,6 +7,7 @@
       "Bash(make seed)",
       "Bash(make topics)",
       "Bash(make register)",
+      "Bash(make migrate)",
       "Bash(make logs)",
       "Bash(make lint)",
       "Bash(make test)",
