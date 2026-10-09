@@ -1,6 +1,6 @@
 # Dataset Choice
 
-Research for open question #1 in [implementation_plan.md](implementation_plan.md) (synthetic vs real dataset). Researched 2026-10-07.
+Research for open question #1 in [implementation_plan.md](implementation_plan.md) (synthetic vs real dataset). Researched 2026-10-07; HERB verified and loaded 2026-10-09 (`make seed`, `scripts/load_herb.py`).
 
 ## Recommendation
 
@@ -28,14 +28,14 @@ A synthetic but realistic company: 530 employees, 6 organizations, 30 products (
 |---|---|
 | Artifacts | 39,190: 33,632 Slack messages (302 channels), 3,562 pull requests, 575 shared URLs, 400 documents, 321 meeting transcripts, 50 meeting chats, 120 customer profiles |
 | Questions | 815 answerable + 699 unanswerable (1,514 total) |
-| Question categories | Content (238), people search (260), customer search (130), artifact search (187) |
+| Question categories | `type` field: `content` (238), `person` (260), `company` (130), `pr` (167), `url` (20). The paper groups `pr` + `url` as artifact search (187). |
 | Size | 28.9 MB |
 | License | CC BY-NC 4.0 |
-| Layout | `metadata/` (employees, org tree, customers); `products/<Product>.json` with `team` (employee ids), `customers`, `artifacts` |
+| Layout | `metadata/` (employees with `org`, org tree, customers); `products/<Product>.json` with `team` (employee ids), `customers`, one list per artifact type (`slack`, `documents`, `meeting_transcripts`, `meeting_chats`, `urls`, `prs`), `answerable_questions` (`question`, `ground_truth`, `citations`, `type`) and `unanswerable_questions` (plain strings) |
 
 ### Why it fits
 
-- **Tenants and ACLs come from the data.** Organization -> `tenant_id`; product team -> `group:<product>`; channel membership -> individual principals.
+- **Tenants and ACLs come from the data.** Organization -> `tenant_id`; product team -> `group:<product>`. Every product's team sits inside exactly one organization, so the mapping has no conflicts. (Channel membership isn't in the data; only who posted.)
 - **Query mix.** People, customer and artifact searches target exact ids (`eid_...`, `CUST-0001`, PR links, URLs), where BM25 wins. Content questions are semantic.
 - **"Not found" test.** 699 unanswerable questions exercise Phase 4's "answer not found when context is insufficient".
 - **CDC stream.** Every artifact has a timestamp, so it can be replayed in time order as live inserts. Edits and deletes are generated on top.
@@ -45,21 +45,33 @@ A synthetic but realistic company: 530 employees, 6 organizations, 30 products (
 
 1. **Non-commercial license.** Fine for a portfolio or research project, not for a commercial product.
 2. **Synthetic (LLM-generated).** A "hybrid beats vector" result on it is less convincing alone, hence the CQADupStack cross-check.
-3. **Gold evidence ids not yet confirmed.** The paper says artifacts are linked to the questions they support, but does not report retrieval recall against them, and the field was not confirmed in the released JSON. **Verify this first after download**; recall@k depends on it.
-4. **Aggregation questions.** Some questions (e.g. "which customer has the most bugs") cannot be answered by single-shot retrieval. Report recall per category.
-5. **Short Slack messages dominate** (86% of artifacts). Decide how they map onto `documents`, e.g. one row per channel per day, with message ids kept so gold evidence still maps to rows.
+3. **Gold evidence: verified.** Every answerable question has `citations`, a list of artifact ids. All of them resolve to artifacts in the same product (none missing, none cross-product), so recall can be measured.
+4. **Many citations per question.** 71 on average (11 to 683), mostly Slack messages (53.6k of 57.9k citation references). Plain recall@10 is capped far below 1 by construction. Report recall at larger k plus a ranking metric (nDCG) or evidence hit rate (any cited artifact in the top k), per category.
+5. **Aggregation questions.** Some questions (e.g. "which customer has the most bugs") cannot be answered by single-shot retrieval. Report recall per category.
+6. **Short Slack messages dominate** (87% of rows; median 143 characters, max 655). There are no thread replies, so one row per message maps 1:1 to citations.
 
-### Mapping onto `documents`
+### Mapping onto `documents` (implemented in `scripts/load_herb.py`)
+
+One row per artifact: 38,570 rows. That's 33,632 Slack messages, 3,562 PRs, 605 URLs, 400 documents, 321 meeting transcripts and 50 meeting chats, across 6 tenants of 5.6k to 7.2k rows each.
 
 | Column | Source |
 |---|---|
-| `tenant_id` | organization |
-| `acl_principals` | product team employee ids, `group:<product>`, channel members for Slack |
-| `title` | artifact type + channel / document / PR title |
-| `body` | message, transcript, document or PR text |
-| `updated_at` | artifact timestamp |
+| `tenant_id` | organization of the product team (`einstein`, `mulesoft`, `sales`, `salesforce`, `slack`, `tableau`) |
+| `acl_principals` | `["group:<Product>"]` |
+| `source_type` | `slack`, `document`, `meeting_transcript`, `meeting_chat`, `url`, `pr` |
+| `source_id` | `<Product>/<artifact id>`, so a question's citations map to rows by prefixing its product |
+| `title` | product plus channel, document type, meeting type, PR number and title, or the URL |
+| `body` | the text, prefixed with its author or participants so people-search questions are answerable (`eid_a: ...`, `Author: ...`, `Participants: ...`); PRs include their reviews, documents their feedback |
+| `created_at`, `updated_at` | artifact timestamp in UTC; URLs have none and get the load time |
 
-The schema will likely need `source_type` and `source_id` columns so evaluation can map gold artifact ids back to rows.
+Data quirks found while loading:
+
+- 30 URL ids repeat within the same product (the same link shared twice); the loader keeps the first.
+- 30 more URL ids appear in several products; the product prefix in `source_id` keeps them distinct.
+- Some PRs come from real open-source repos (e.g. `apache/airflow`) with `EMP_...` author ids and 2024 dates.
+- Timestamps run from 2026-01 to 2027-07.
+
+Possible richer ACL later: restrict meeting transcripts to their `participants`. That would need the evaluation to pick callers who can see each question's gold evidence.
 
 ## Secondary: CQADupStack (BEIR)
 
@@ -86,10 +98,12 @@ The schema will likely need `source_type` and `source_id` columns so evaluation 
 
 ## Next steps
 
-1. Download HERB and confirm questions carry gold evidence artifact ids.
-2. Decide the Slack grouping and add `source_type` / `source_id` to the schema.
-3. Write the loader: replay artifacts in timestamp order into Postgres, then generate edits, deletes and team-membership changes.
-4. Record the decision in the plan's open questions.
+1. ~~Download HERB and confirm questions carry gold evidence artifact ids.~~ Done: `citations`.
+2. ~~Decide the Slack grouping and add `source_type` / `source_id` to the schema.~~ Done: one row per message.
+3. ~~Write the loader.~~ Done: `make seed` bulk-loads everything.
+4. ~~Record the decision in the plan's open questions.~~ Done.
+5. For the freshness benchmark (Phase 6): replay artifacts in timestamp order as live inserts, then generate edits, deletes and team-membership changes.
+6. For evaluation (Phase 6): export questions with citations mapped to `source_id`, and load 3-4 CQADupStack subforums.
 
 ## Sources
 

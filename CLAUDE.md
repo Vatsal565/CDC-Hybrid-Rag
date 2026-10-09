@@ -15,7 +15,8 @@ Run from the repo root.
 |---|---|
 | `make up` | Start the stack and register the Debezium connector (waits for Kafka Connect) |
 | `make down` | Stop the stack, keep data |
-| `make seed` | Insert demo rows |
+| `make migrate` | Apply `db/schema.sql` to the running Postgres (idempotent; upgrades existing tables) |
+| `make seed` | `make migrate`, then load HERB (38,570 rows, 6 tenants) via `scripts/load_herb.py`; re-runs insert nothing |
 | `make topics` | List Kafka topics |
 | `make register` | Re-register the connector from `docker/connectors/*.json` |
 | `make logs` | Follow container logs |
@@ -42,11 +43,12 @@ CDC topic: `cdc.public.documents`. DLT: `cdc.public.documents.dlt`. Python servi
 ## Layout
 
 - `docker/`: compose, Kafka Connect image, connector config, Prometheus/Grafana provisioning
-- `db/schema.sql`: source table `documents` (runs only when the `pgdata` volume is first created)
+- `db/schema.sql`: source table `documents`; runs automatically on a fresh `pgdata` volume, and `make migrate` re-applies it. Keep every statement idempotent (`IF NOT EXISTS`).
+- `data/herb/`: downloaded HERB dataset (gitignored, CC BY-NC 4.0). Rows have `source_type` and `source_id = <Product>/<artifact id>`, matching HERB question citations.
 - `services/indexer`, `services/dlt_replayer`, `services/query_api`: Python services
 - `common/`: shared config (`common/config.py`, env vars with defaults)
 - `eval/`: recall, freshness, leakage evaluation
-- `scripts/`: connector registration, seeding
+- `scripts/`: connector registration, HERB loader (`load_herb.py`), smoke test
 
 ## Rules that must not break
 

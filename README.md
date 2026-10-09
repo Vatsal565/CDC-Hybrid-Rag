@@ -11,9 +11,12 @@ queried with tenant/ACL filtering, RRF fusion, reranking and an LLM-grounded ans
 
 ```bash
 make up        # postgres, kafka (KRaft), schema registry, debezium, opensearch, qdrant, prometheus, grafana
-make seed      # demo rows
+make seed      # load the HERB dataset: ~38.6k rows, 6 tenants (downloads it on first run)
 make topics    # expect cdc.public.documents
+make smoke     # insert/update/delete a row and verify the CDC events in Kafka
 ```
+
+`make seed` and `make smoke` need the dev environment (see below) activated. HERB is CC BY-NC 4.0 and is downloaded into `data/` (gitignored), never committed; see [docs/dataset.md](docs/dataset.md).
 
 | Service | URL |
 |---|---|

@@ -61,6 +61,7 @@ Each phase ends in something runnable and a check we can both verify.
 - Postgres schema, seed script (multi-tenant, with ACLs, a few thousand docs).
 - Register the Debezium connector (Avro, `ExtractNewRecordState` off, to keep `op`, `source.lsn`, `ts_ms`).
 - **Done when:** an `INSERT` shows up in `kafka-avro-console-consumer`.
+- **Status (2026-10-09): done.** `make seed` loads HERB (38,570 rows, 6 tenants, `group:<Product>` ACLs) and produces exactly 38,570 Avro change events; the console consumer decodes them; `make smoke` verifies insert/update/delete events at about 0.5s commit-to-Kafka. Adding `source_type`/`source_id` live also passed the decision #8 schema-evolution check (Schema Registry v2 accepted under BACKWARD).
 
 ### Phase 1 - Indexing worker (core pipeline)
 - Consumer with manual commits; decode Avro; route on `op` (c/u/r/d).
@@ -109,7 +110,7 @@ Each phase ends in something runnable and a check we can both verify.
 
 ## 6. Open questions (need your call)
 
-1. Dataset: synthetic generated, or a real dataset (e.g. support tickets / wiki / product docs)?
+1. ~~Dataset: synthetic generated, or a real dataset (e.g. support tickets / wiki / product docs)?~~ Decided: HERB, with CQADupStack to cross-check recall (see `dataset.md`).
 2. Embeddings/reranker local, or hosted APIs?
 3. Is Python acceptable for all services, or do you want the indexer in Java/Go?
 4. Scope of ACL model: `tenant_id` + flat principal list (proposed), or role hierarchies / row-level groups?
