@@ -6,6 +6,7 @@ x-healthcheck-defaults: &hc
   retries: 5
   start_period: 30s   # failures during a cold start don't count toward retries
 
+# Every port binds to 127.0.0.1: none of these services has authentication enabled.
 services:
   postgres:
     image: debezium/postgres:16   # wal_level=logical preconfigured
@@ -13,7 +14,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       POSTGRES_DB: ${POSTGRES_DB:-appdb}
-    ports: ["${POSTGRES_HOST_PORT:-5433}:5432"]   # 5433 on the host: 5432 is often taken by a local Postgres
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"]   # 5433 on the host: 5432 is often taken by a local Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ../db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
@@ -29,7 +30,7 @@ services:
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_LISTENERS: PLAINTEXT://kafka:29092,CONTROLLER://kafka:9093,EXTERNAL://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://127.0.0.1:9092   # IPv4: ports bind to 127.0.0.1 only
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
@@ -37,7 +38,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-    ports: ["9092:9092"]
+    ports: ["127.0.0.1:9092:9092"]
     volumes: [kafkadata:/var/lib/kafka/data]   # keeps topics and Connect offsets across restarts
     healthcheck:
       test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server kafka:29092 >/dev/null 2>&1"]
@@ -52,7 +53,7 @@ services:
       SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
       SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: BACKWARD
-    ports: ["8081:8081"]
+    ports: ["127.0.0.1:8081:8081"]
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8081/subjects >/dev/null"]
       <<: *hc
@@ -79,7 +80,7 @@ services:
       CONNECT_VALUE_CONVERTER: io.confluent.connect.avro.AvroConverter
       CONNECT_VALUE_CONVERTER_SCHEMA_REGISTRY_URL: http://schema-registry:8081
       CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
-    ports: ["8083:8083"]
+    ports: ["127.0.0.1:8083:8083"]
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null"]
       interval: 10s
@@ -93,7 +94,7 @@ services:
       DISABLE_SECURITY_PLUGIN: "true"
       DISABLE_INSTALL_DEMO_CONFIG: "true"
       OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
-    ports: ["9200:9200"]
+    ports: ["127.0.0.1:9200:9200"]
     volumes: [osdata:/usr/share/opensearch/data]
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health >/dev/null"]
@@ -101,13 +102,13 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.19.2   # keep within one minor version of qdrant-client
-    ports: ["6333:6333", "6334:6334"]
+    ports: ["127.0.0.1:6333:6333", "127.0.0.1:6334:6334"]
     volumes: [qdrantdata:/qdrant/storage]
 
   prometheus:
     image: prom/prometheus:v2.54.1
     volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
-    ports: ["9090:9090"]
+    ports: ["127.0.0.1:9090:9090"]
     extra_hosts: ["host.docker.internal:host-gateway"]
 
   grafana:
@@ -115,7 +116,7 @@ services:
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro

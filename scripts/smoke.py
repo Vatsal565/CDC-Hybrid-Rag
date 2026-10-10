@@ -72,7 +72,7 @@ class Tap:
         self.key_de, self.value_de = AvroDeserializer(registry), AvroDeserializer(registry)
         self.doc_id = None
         self.events = []  # first occurrence of each (op, lsn), in arrival order
-        self.raw = {}  # op -> (key bytes, value bytes), for re-publishing
+        self.raw = {}  # op -> (key bytes, value bytes, partition), for re-publishing
         self.tombstone = False
         if parts := self.partitions():
             self.assign(parts, at_end=True)
@@ -126,7 +126,7 @@ class Tap:
             return  # a re-published copy
         value["kafka_ms"] = time.time() * 1000 - value["source"]["ts_ms"]
         self.events.append(value)
-        self.raw.setdefault(value["op"], (msg.key(), msg.value()))
+        self.raw.setdefault(value["op"], (msg.key(), msg.value(), msg.partition()))
 
 
 class Indexes:
@@ -248,8 +248,10 @@ def main() -> int:
         results.append((ok, f"Indexes: {label[op]} in OpenSearch and Qdrant"))
 
     def replay_insert(expected_state: list, label: str) -> None:
-        key, value = tap.raw["c"]
-        producer.produce(topic, key=key, value=value)
+        key, value, partition = tap.raw["c"]
+        # Same partition as the original: librdkafka's default partitioner differs from Kafka
+        # Connect's murmur2, so relying on the key could send the copy to another partition.
+        producer.produce(topic, key=key, value=value, partition=partition)
         producer.flush(10)
         ok = indexes.caught_up(t) and indexes.state(tap.doc_id) == (expected_state, expected_state)
         results.append((ok, f"Indexes: {label}"))

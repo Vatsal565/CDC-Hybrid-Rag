@@ -14,6 +14,7 @@
     "publication.autocreate.mode": "filtered",
     "snapshot.mode": "initial",
     "tombstones.on.delete": "true",
+    "skipped.operations": "none",
     "decimal.handling.mode": "double",
     "time.precision.mode": "connect"
   }

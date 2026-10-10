@@ -18,6 +18,22 @@ ALTER TABLE documents ADD COLUMN IF NOT EXISTS source_id   TEXT;
 CREATE INDEX IF NOT EXISTS documents_tenant_idx ON documents (tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS documents_source_uidx ON documents (source_type, source_id);
 
+-- Tenant and ACL values drive query-time security, so reject values that could match by
+-- accident: a blank tenant, or NULL/blank principals. An empty array stays valid (visible to
+-- nobody). The indexer checks the same thing (services/indexer/events.py).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_tenant_not_blank') THEN
+        ALTER TABLE documents ADD CONSTRAINT documents_tenant_not_blank
+            CHECK (btrim(tenant_id) <> '');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_acl_entries_valid') THEN
+        ALTER TABLE documents ADD CONSTRAINT documents_acl_entries_valid
+            CHECK (array_position(acl_principals, NULL) IS NULL
+                   AND NOT ('' = ANY (acl_principals)));
+    END IF;
+END $$;
+
 -- Full old row on UPDATE/DELETE; avoids missing TOASTed text columns in CDC events.
 ALTER TABLE documents REPLICA IDENTITY FULL;
 

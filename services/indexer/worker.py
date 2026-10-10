@@ -20,7 +20,7 @@ from qdrant_client import QdrantClient
 from common.config import settings
 from services.indexer.embedder import Embedder
 from services.indexer.events import ChangeEvent, from_debezium
-from services.indexer.indexes import ensure_indexes
+from services.indexer.indexes import ensure_indexes, protect_from_auto_create
 from services.indexer.offsets import behind_retention, next_offsets, owned
 from services.indexer.processor import BatchProcessor
 from services.indexer.stores import OpenSearchChunks, OpenSearchVersions, QdrantChunks
@@ -48,6 +48,7 @@ def build_processor() -> BatchProcessor:
     os_client = OpenSearch(settings.opensearch_url, timeout=60)
     qdrant = QdrantClient(url=settings.qdrant_url, timeout=60)
     created = ensure_indexes(os_client, qdrant, embedder.dims)
+    protect_from_auto_create(os_client, settings.chunks_index, settings.versions_index)
     if created:
         log.info("created %s", ", ".join(created))
     log.info("embedding with %s on %s", settings.embedding_model, embedder.device)

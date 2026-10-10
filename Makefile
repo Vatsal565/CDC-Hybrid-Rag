@@ -1,9 +1,10 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes indexer topics logs lint test smoke
+.PHONY: up down reset register migrate seed indexes reindex indexer topics logs lint test smoke
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
+	./scripts/ensure-topics.sh
 	@echo "waiting for Kafka Connect (up to 180s)..."; \
 	for i in $$(seq 1 60); do \
 	  curl -sf http://localhost:8083/connectors >/dev/null && break; \
@@ -23,6 +24,8 @@ seed: migrate   ## load the HERB dataset (downloads it on first run; safe to re-
 	python scripts/load_herb.py
 indexes:   ## create the OpenSearch indexes and Qdrant collection (idempotent)
 	python -m services.indexer.indexes
+reindex:   ## DESTRUCTIVE: drop the indexes + indexer offsets; next `make indexer` replays the topic
+	python -m services.indexer.indexes --drop
 indexer:   ## run the indexer: Kafka CDC events -> OpenSearch + Qdrant (Ctrl-C to stop)
 	python -m services.indexer
 topics:

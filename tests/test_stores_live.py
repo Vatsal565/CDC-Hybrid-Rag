@@ -12,7 +12,7 @@ qdrant_client = pytest.importorskip("qdrant_client")
 
 from common.config import settings
 from services.indexer.events import ChangeEvent
-from services.indexer.indexes import ensure_indexes
+from services.indexer.indexes import IndexStateError, ensure_indexes
 from services.indexer.processor import BatchProcessor
 from services.indexer.stores import (
     OpenSearchChunks,
@@ -168,3 +168,44 @@ def test_version_records_only_move_forward(stores):
     with pytest.raises(StoreError, match="409"):
         versions.put({7: (200, False)})  # e.g. a second writer holding an older event
     assert versions.get([7]) == {7: 300}
+
+
+def temp_names():
+    suffix = uuid.uuid4().hex[:8]
+    return {
+        "chunks_index": f"test_chunks_{suffix}",
+        "versions_index": f"test_versions_{suffix}",
+        "collection": f"test_chunks_{suffix}",
+    }
+
+
+def cleanup(os_client, qdrant, names):
+    os_client.indices.delete(
+        index=[names["chunks_index"], names["versions_index"]], ignore_unavailable=True
+    )
+    if qdrant.collection_exists(names["collection"]):
+        qdrant.delete_collection(names["collection"])
+
+
+def test_refuses_to_start_when_versions_survive_a_lost_store(clients):
+    os_client, qdrant = clients
+    names = temp_names()
+    try:
+        ensure_indexes(os_client, qdrant, DIMS, **names)
+        qdrant.delete_collection(names["collection"])  # e.g. the qdrantdata volume was lost
+        with pytest.raises(IndexStateError, match="is missing"):
+            ensure_indexes(os_client, qdrant, DIMS, **names)
+    finally:
+        cleanup(os_client, qdrant, names)
+
+
+def test_detects_an_index_recreated_with_a_dynamic_mapping(clients):
+    os_client, qdrant = clients
+    names = temp_names()
+    try:
+        # A plain write auto-creates the index with a dynamic mapping (text, not keyword).
+        os_client.index(index=names["chunks_index"], body={"tenant_id": "sales"}, refresh=True)
+        with pytest.raises(IndexStateError, match="dynamic=strict"):
+            ensure_indexes(os_client, qdrant, DIMS, **names)
+    finally:
+        cleanup(os_client, qdrant, names)
