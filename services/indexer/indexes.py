@@ -62,18 +62,21 @@ QDRANT_PAYLOAD_INDEXES = {
 }
 
 
-def ensure_indexes(os_client: OpenSearch, qdrant: QdrantClient, dims: int) -> list[str]:
+def ensure_indexes(
+    os_client: OpenSearch,
+    qdrant: QdrantClient,
+    dims: int,
+    chunks_index: str = settings.chunks_index,
+    versions_index: str = settings.versions_index,
+    collection: str = settings.qdrant_collection,
+) -> list[str]:
     """Create whatever is missing; return what was created. Fails if Qdrant has other dims."""
     created = []
-    for name, body in (
-        (settings.chunks_index, CHUNKS_INDEX),
-        (settings.versions_index, VERSIONS_INDEX),
-    ):
+    for name, body in ((chunks_index, CHUNKS_INDEX), (versions_index, VERSIONS_INDEX)):
         if not os_client.indices.exists(index=name):
             os_client.indices.create(index=name, body=body)
             created.append(f"opensearch/{name}")
 
-    collection = settings.qdrant_collection
     if qdrant.collection_exists(collection):
         existing = qdrant.get_collection(collection).config.params.vectors.size
         if existing != dims:
