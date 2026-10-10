@@ -11,7 +11,12 @@ class Settings:
     qdrant_url: str = os.getenv("QDRANT_URL", "http://localhost:6333")
     cdc_topic: str = os.getenv("CDC_TOPIC", "cdc.public.documents")
     dlt_topic: str = os.getenv("DLT_TOPIC", "cdc.public.documents.dlt")
+    chunks_index: str = os.getenv("CHUNKS_INDEX", "chunks")  # OpenSearch
+    versions_index: str = os.getenv("VERSIONS_INDEX", "doc_versions")  # OpenSearch
+    qdrant_collection: str = os.getenv("QDRANT_COLLECTION", "chunks")
+    indexer_group_id: str = os.getenv("INDEXER_GROUP_ID", "indexer")
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "64"))
     reranker_model: str = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-base")
 
 

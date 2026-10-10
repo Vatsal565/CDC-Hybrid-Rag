@@ -8,6 +8,7 @@
       "Bash(make topics)",
       "Bash(make register)",
       "Bash(make migrate)",
+      "Bash(make indexes)",
       "Bash(make logs)",
       "Bash(make lint)",
       "Bash(make test)",
