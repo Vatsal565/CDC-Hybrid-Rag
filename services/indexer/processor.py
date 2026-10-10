@@ -42,7 +42,7 @@ class BatchResult:
     skipped: int = 0  # superseded within the batch, or not newer than the stored version
     deleted: int = 0
     chunks: int = 0
-    max_lag_ms: float = 0.0  # commit in Postgres -> written to both stores
+    max_lag_ms: float = 0.0  # commit in Postgres -> written to both stores (excludes op=r)
 
 
 def to_chunks(event: ChangeEvent) -> list[Chunk]:
@@ -103,5 +103,6 @@ class BatchProcessor:
         now_ms = time.time() * 1000
         result.chunks = len(chunks)
         result.deleted = sum(e.op == "d" for e in fresh)
-        result.max_lag_ms = max(now_ms - e.ts_ms for e in fresh)
+        # Snapshot reads carry the time the row was read, not a commit time (decision #7).
+        result.max_lag_ms = max((now_ms - e.ts_ms for e in fresh if e.op != "r"), default=0.0)
         return result

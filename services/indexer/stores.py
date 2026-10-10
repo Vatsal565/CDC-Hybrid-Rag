@@ -29,6 +29,24 @@ def batched(items: Iterable, n: int) -> Iterator[tuple]:
         yield part
 
 
+class StoreError(RuntimeError):
+    """A store write failed. Messages carry ids and error types, never document content."""
+
+
+def bulk(client: OpenSearch, actions: Iterable[dict], what: str) -> None:
+    try:
+        helpers.bulk(client, actions)
+    except helpers.BulkIndexError as exc:
+        # Each error item embeds the failed document's _source (chunk text, tenant, ACL).
+        # Keep only id, status and error type so content never reaches logs or DLT headers.
+        failed = [
+            (op.get("_id"), op.get("status"), (op.get("error") or {}).get("type"))
+            for item in exc.errors
+            for op in item.values()
+        ]
+        raise StoreError(f"{what}: {len(failed)} writes failed, e.g. {failed[:5]}") from None
+
+
 def chunk_fields(c: Chunk) -> dict:
     return {
         "doc_id": c.doc_id,
@@ -52,7 +70,7 @@ class OpenSearchChunks:
         actions = (
             {"_index": self.index, "_id": c.chunk_id, "_source": chunk_fields(c)} for c in chunks
         )
-        helpers.bulk(self.client, actions)  # raises BulkIndexError if any document fails
+        bulk(self.client, actions, "OpenSearch chunk upsert")
 
     def delete_older(self, docs: dict[int, int]) -> None:
         # delete_by_query only sees refreshed documents. Without this, an update arriving within
@@ -67,9 +85,15 @@ class OpenSearchChunks:
                 index=self.index,
                 body={"query": {"bool": {"should": should, "minimum_should_match": 1}}},
                 conflicts="proceed",
+                refresh=True,  # removed chunks stop matching searches right away
             )
-            if resp.get("failures"):
-                raise RuntimeError(f"OpenSearch delete_by_query failures: {resp['failures'][:3]}")
+            # With conflicts=proceed, a conflict or timeout leaves chunks behind without an
+            # exception; the version would then be recorded and the leftovers never retried.
+            if resp.get("failures") or resp.get("version_conflicts") or resp.get("timed_out"):
+                raise StoreError(
+                    f"OpenSearch delete_by_query incomplete: failures={len(resp.get('failures', []))} "
+                    f"version_conflicts={resp.get('version_conflicts')} timed_out={resp.get('timed_out')}"
+                )
 
 
 class QdrantChunks:
@@ -114,13 +138,17 @@ class OpenSearchVersions:
         return {int(d["_id"]): d["_source"]["lsn"] for d in resp["docs"] if d.get("found")}
 
     def put(self, versions: dict[int, tuple[int, bool]]) -> None:
+        """The LSN doubles as OpenSearch's external version, so a record can only move forward:
+        a write that isn't newer fails with a 409 (a second writer), instead of rolling back."""
         now = datetime.now(UTC).isoformat()
         actions = (
             {
                 "_index": self.index,
                 "_id": str(doc_id),
+                "_version": lsn,
+                "_version_type": "external",
                 "_source": {"lsn": lsn, "deleted": deleted, "indexed_at": now},
             }
             for doc_id, (lsn, deleted) in versions.items()
         )
-        helpers.bulk(self.client, actions)
+        bulk(self.client, actions, "doc_versions put (409 = a newer version exists)")

@@ -1,15 +1,16 @@
 """Indexer service: consume CDC events from Kafka and apply them to OpenSearch and Qdrant.
 
-Offsets are committed only after a batch is fully applied (implementation_plan.md decision #4).
-Until retries and the DLT exist (Phase 2), a failure stops the service without committing,
-so a restart resumes from the last committed batch and nothing is lost.
+Offsets are committed only after a batch is fully applied (implementation_plan.md decision #4),
+and only for partitions this instance still owns. Until retries and the DLT exist (Phase 2), a
+failure stops the service without committing, so a restart resumes from the last committed
+batch and nothing is lost.
 """
 
 import logging
 import signal
 import time
 
-from confluent_kafka import Consumer, KafkaException, Message
+from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
@@ -20,6 +21,7 @@ from common.config import settings
 from services.indexer.embedder import Embedder
 from services.indexer.events import ChangeEvent, from_debezium
 from services.indexer.indexes import ensure_indexes
+from services.indexer.offsets import behind_retention, next_offsets, owned
 from services.indexer.processor import BatchProcessor
 from services.indexer.stores import OpenSearchChunks, OpenSearchVersions, QdrantChunks
 
@@ -73,6 +75,27 @@ def next_batch(consumer: Consumer) -> list[Message]:
     return good
 
 
+class Assignment:
+    """Rebalance callbacks. A partition whose committed offset is older than what Kafka still
+    retains would silently skip deleted events (auto.offset.reset), so that stops the service."""
+
+    def __init__(self):
+        self.problem: str | None = None
+
+    def on_assign(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+        for c in consumer.committed(partitions, timeout=10):
+            low, _ = consumer.get_watermark_offsets(c, timeout=10)
+            if behind_retention(c.offset, low):
+                self.problem = (
+                    f"{c.topic}[{c.partition}]: committed offset {c.offset} is below the oldest "
+                    f"retained offset {low}; events were lost to retention, rebuild the indexes"
+                )
+        log.info("assigned %s", [f"{p.topic}[{p.partition}]" for p in partitions])
+
+    def on_revoke(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+        log.info("revoked %s", [f"{p.topic}[{p.partition}]" for p in partitions])
+
+
 def run() -> None:
     processor = build_processor()
     decode = Decoder(settings.schema_registry_url)
@@ -84,7 +107,10 @@ def run() -> None:
             "auto.offset.reset": "earliest",
         }
     )
-    consumer.subscribe([settings.cdc_topic])
+    assignment = Assignment()
+    consumer.subscribe(
+        [settings.cdc_topic], on_assign=assignment.on_assign, on_revoke=assignment.on_revoke
+    )
 
     stopping = False
 
@@ -100,13 +126,20 @@ def run() -> None:
     log.info("consuming %s as group %s", settings.cdc_topic, settings.indexer_group_id)
     try:
         while not stopping:
-            messages = next_batch(consumer)
+            batch = next_batch(consumer)
+            if assignment.problem:
+                raise RuntimeError(assignment.problem)
+            mine = {(tp.topic, tp.partition) for tp in consumer.assignment()}
+            messages = owned(batch, mine)
+            if len(messages) < len(batch):
+                log.info("dropped %d messages from revoked partitions", len(batch) - len(messages))
             if not messages:
                 continue
             started = time.perf_counter()
             events = [e for e in map(decode, messages) if e is not None]
             result = processor.process(events)
-            consumer.commit(asynchronous=False)
+            offsets = [TopicPartition(t, p, o) for (t, p), o in next_offsets(messages).items()]
+            consumer.commit(offsets=offsets, asynchronous=False)
             totals["events"] += len(messages)
             totals["applied"] += result.applied
             totals["chunks"] += result.chunks

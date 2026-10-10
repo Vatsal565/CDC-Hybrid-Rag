@@ -18,6 +18,7 @@ from services.indexer.stores import (
     OpenSearchChunks,
     OpenSearchVersions,
     QdrantChunks,
+    StoreError,
 )
 
 DIMS = 4
@@ -61,14 +62,14 @@ def fake_embed(texts):
     return [[1.0, float(len(t) % 7), 0.5, 0.25] for t in texts]
 
 
-def event(lsn, op, body=None, doc_id=7):
+def event(lsn, op, body=None, doc_id=7, acl=("group:Demo",)):
     row = None
     if op != "d":
         row = {
             "tenant_id": "sales",
             "title": "Demo doc",
             "body": body,
-            "acl_principals": ["group:Demo"],
+            "acl_principals": list(acl),
             "source_type": "document",
             "source_id": "Demo/doc",
             "updated_at": "2026-10-10T12:00:00.000000Z",
@@ -137,3 +138,33 @@ def test_exact_subfield_matches_hyphenated_ids(stores):
             index=names["chunks_index"], body={"query": {"match": {"text.exact": term}}}
         )["hits"]["total"]["value"]
         assert hits == 1, term
+
+
+def test_acl_revocation_reaches_both_stores(stores):
+    proc, os_client, qdrant, names = stores
+    proc.process([event(100, "c", LONG, acl=["group:A", "group:B"])])
+    proc.process([event(200, "u", LONG, acl=["group:B"])])
+    for chunks in (
+        os_chunks_of(os_client, names["chunks_index"], 7),
+        qd_chunks_of(qdrant, names["collection"], 7),
+    ):
+        assert len(chunks) == 3 and all(c["acl"] == ["group:B"] for c in chunks)
+
+
+def test_deleted_chunks_stop_matching_without_waiting_for_refresh(stores):
+    proc, os_client, _, names = stores
+    proc.process([event(100, "c", "soon gone")])
+    proc.process([event(200, "d")])
+    hits = os_client.search(  # deliberately no explicit refresh here
+        index=names["chunks_index"], body={"query": {"term": {"doc_id": 7}}}
+    )["hits"]["total"]["value"]
+    assert hits == 0
+
+
+def test_version_records_only_move_forward(stores):
+    _, os_client, _, names = stores
+    versions = OpenSearchVersions(os_client, names["versions_index"])
+    versions.put({7: (300, False)})
+    with pytest.raises(StoreError, match="409"):
+        versions.put({7: (200, False)})  # e.g. a second writer holding an older event
+    assert versions.get([7]) == {7: 300}

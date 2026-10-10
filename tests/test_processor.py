@@ -1,6 +1,6 @@
 import pytest
 
-from services.indexer.events import ChangeEvent, from_debezium
+from services.indexer.events import UNAVAILABLE, BadEvent, ChangeEvent, from_debezium
 from services.indexer.processor import BatchProcessor
 
 
@@ -42,10 +42,10 @@ class FakeVersions:
         self.records.update(versions)
 
 
-def row(body, title="T", acl=("group:Demo",)):
+def row(body, title="T", acl=("group:Demo",), tenant="sales"):
     return {
         "id": 1,
-        "tenant_id": "sales",
+        "tenant_id": tenant,
         "title": title,
         "body": body,
         "acl_principals": list(acl),
@@ -159,20 +159,50 @@ def test_acl_change_alone_rewrites_chunk_metadata(env):
     assert os_.doc(1)[0].acl == qd.doc(1)[0].acl == ["group:B"]
 
 
+def test_tenant_change_alone_rewrites_chunk_metadata(env):
+    proc, os_, qd, _, _ = env
+    proc.process([upsert(10, LONG, op="c", tenant="sales")])
+    proc.process([upsert(20, LONG, tenant="tableau")])
+    for store in (os_, qd):
+        assert {c.tenant_id for c in store.doc(1)} == {"tableau"}
+
+
+def test_lag_ignores_snapshot_reads(env):
+    proc, *_ = env
+    snapshot = ChangeEvent(doc_id=1, op="r", lsn=10, ts_ms=0, row=row("x"))
+    assert proc.process([snapshot]).max_lag_ms == 0.0
+
+
 def envelope(op, before=None, after=None, lsn=100):
     return {"op": op, "before": before, "after": after, "source": {"lsn": lsn, "ts_ms": 5}}
 
 
-def test_from_debezium_maps_ops_and_ignores_tombstones_and_others():
+def test_from_debezium_maps_ops_and_ignores_tombstones():
     after = row("b")
     assert from_debezium({"id": 1}, None) is None  # tombstone
-    assert from_debezium({"id": 1}, envelope("t")) is None  # truncate
     created = from_debezium({"id": 1}, envelope("c", after=after))
     assert (created.op, created.lsn, created.ts_ms, created.row) == ("c", 100, 5, after)
     deleted = from_debezium({"id": 1}, envelope("d", before=after))
     assert (deleted.op, deleted.row) == ("d", None)
 
 
-def test_from_debezium_rejects_events_without_lsn():
-    with pytest.raises(ValueError, match="source.lsn"):
-        from_debezium({"id": 1}, envelope("c", after=row("b"), lsn=None))
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (envelope("t"), "TRUNCATE"),
+        (envelope("m"), "unsupported"),
+        (envelope("c", after=row("b"), lsn=None), "source.lsn"),
+        (envelope("c", after=row("b", tenant="  ")), "blank tenant_id"),
+        (envelope("u", after=row("b", acl=["group:A", ""])), "acl_principals"),
+        (envelope("u", after=row("b", acl=["group:A", None])), "acl_principals"),
+        (envelope("u", after=row(UNAVAILABLE)), "TOAST placeholder"),
+    ],
+)
+def test_from_debezium_rejects_events_it_cannot_apply_safely(value, message):
+    with pytest.raises(BadEvent, match=message):
+        from_debezium({"id": 1}, value)
+
+
+def test_empty_acl_is_valid_and_means_visible_to_nobody():
+    event = from_debezium({"id": 1}, envelope("c", after=row("b", acl=[])))
+    assert event.row["acl_principals"] == []

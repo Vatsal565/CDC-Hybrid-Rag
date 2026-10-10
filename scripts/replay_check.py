@@ -20,6 +20,7 @@ import time
 import uuid
 
 from confluent_kafka import OFFSET_BEGINNING, Consumer, TopicPartition
+from confluent_kafka.admin import AdminClient
 from opensearchpy import OpenSearch, helpers
 from qdrant_client import QdrantClient
 
@@ -56,15 +57,14 @@ def replay(processor: BatchProcessor) -> tuple[int, int, int]:
     )
     topic = settings.cdc_topic
     parts = consumer.list_topics(topic, timeout=10).topics[topic].partitions
-    ends = {p: consumer.get_watermark_offsets(TopicPartition(topic, p))[1] for p in parts}
+    marks = {p: consumer.get_watermark_offsets(TopicPartition(topic, p)) for p in parts}
+    ends = {p: high for p, (low, high) in marks.items() if high > low}  # skip empty partitions
     consumer.assign([TopicPartition(topic, p, OFFSET_BEGINNING) for p in parts])
     decode = Decoder(settings.schema_registry_url)
     messages = applied = skipped = 0
     try:
         while any(
-            consumer.position([TopicPartition(topic, p)])[0].offset < end
-            for p, end in ends.items()
-            if end > 0
+            consumer.position([TopicPartition(topic, p)])[0].offset < end for p, end in ends.items()
         ):
             batch = next_batch(consumer)
             events = [e for e in map(decode, batch) if e is not None]
@@ -108,6 +108,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--mode", choices=["over", "rebuild"], required=True)
     args = parser.parse_args()
+
+    if args.mode == "over":
+        admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap})
+        group = admin.describe_consumer_groups([settings.indexer_group_id])
+        if group[settings.indexer_group_id].result(timeout=10).members:
+            print("refusing --mode over while the indexer is running (one writer only); stop it")
+            return 1
 
     os_client = OpenSearch(settings.opensearch_url, timeout=120)
     qdrant = QdrantClient(url=settings.qdrant_url, timeout=120)
