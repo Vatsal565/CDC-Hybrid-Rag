@@ -13,15 +13,18 @@ queried with tenant/ACL filtering, RRF fusion, reranking and an LLM-grounded ans
 make up        # postgres, kafka (KRaft), schema registry, debezium, opensearch, qdrant, prometheus, grafana
 make seed      # load the HERB dataset: ~38.6k rows, 6 tenants (downloads it on first run)
 make topics    # expect cdc.public.documents
-make smoke     # insert/update/delete a row and verify the CDC events in Kafka
+make indexer   # Kafka -> OpenSearch + Qdrant; first run backfills ~40k chunks (~100s), then stays live
+make smoke     # (another terminal) insert/update/delete a row; verify Kafka and both indexes
 ```
 
-`make seed` and `make smoke` need the dev environment (see below) activated. HERB is CC BY-NC 4.0 and is downloaded into `data/` (gitignored), never committed; see [docs/dataset.md](docs/dataset.md).
+Then browse the vectors at http://localhost:6333/dashboard and the BM25 index at http://localhost:9200/chunks/_search?q=text.exact:CUST-0001 (4 hits; plain `?q=CUST-0001` matches ~1,100, because the standard analyzer splits the id into `cust` and `0001`).
+
+The Python commands (`make seed`, `make indexer`, `make smoke`) need the dev environment (see below) activated. HERB is CC BY-NC 4.0 and is downloaded into `data/` (gitignored), never committed; see [docs/dataset.md](docs/dataset.md).
 
 | Service | URL |
 |---|---|
 | Postgres | localhost:5433 (app/app, db `appdb`; host port set by `POSTGRES_HOST_PORT`) |
-| Kafka | localhost:9092 |
+| Kafka | 127.0.0.1:9092 |
 | Schema Registry | http://localhost:8081 |
 | Kafka Connect | http://localhost:8083 |
 | OpenSearch | http://localhost:9200 |

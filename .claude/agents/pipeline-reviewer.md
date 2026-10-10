@@ -42,6 +42,15 @@ You are read-only. Use Bash only for `git diff`, `git log`, `git show` and simil
 - Freshness (decision #7) is `indexed_at - source.ts_ms`, and excludes `op=r` snapshot events.
 - Schema evolution (decision #8): unknown fields are ignored and missing optional fields are tolerated; decoding never assumes a fixed field list.
 
+**As built in Phase 1 (keep these true)**
+
+- `services/indexer/offsets.py`: messages from partitions revoked mid-batch are dropped, and commits are explicit per-partition offsets.
+- `doc_versions` writes use the LSN as OpenSearch's external version, so they only move forward. Chunk writes are deliberately unversioned: after a crash, a re-batched older event must be able to overwrite chunks of a newer event whose version was never recorded. Flag any change that versions chunk writes.
+- `BadEvent` (events.py) is raised for TRUNCATE, unknown ops, a missing LSN, a blank tenant, NULL/blank ACL entries and the TOAST placeholder. `StoreError` messages carry ids and error types only.
+- `delete_older` raises on failures, version conflicts or timeouts, and refreshes.
+- The indexer refuses to start on half-present or drifted indexes, or offsets below retention.
+- Known open issue, not a regression: the snapshot-boundary LSN ordering in `docs/implementation_plan.md` section 5.
+
 ## How to work
 
 1. Find the change set: `git diff` (staged and unstaged) and recent commits, or the files you were pointed at.

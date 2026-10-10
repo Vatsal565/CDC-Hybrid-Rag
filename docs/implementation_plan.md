@@ -42,6 +42,7 @@ docs/
    - **Version store.** A small `doc_versions` index in OpenSearch, one record per `doc_id`: `{lsn, deleted, indexed_at}`. A delete sets `deleted: true` instead of removing the record, so its LSN survives (OpenSearch forgets a truly deleted document's version after `index.gc_deletes`, 60s by default).
    - **Check first, record last.** For each event, read the stored version (batched with `mget` per poll). If `incoming lsn <= stored lsn`, skip it as stale or duplicate and count it in a metric. Otherwise apply it to both stores, then write the version record. Recording last means a crash midway leaves the old version, so redelivery reprocesses the event instead of skipping it.
    - **One writer per document.** Only the indexer writes to the stores. The `dlt_replayer` republishes the original key and value bytes to the main topic (same key, same partition), so a replayed event passes through the same version check and never races the indexer on one document.
+   - *As built:* the worker drops messages from partitions revoked mid-batch and commits explicit per-partition offsets, and `doc_versions` is written with the LSN as OpenSearch's external version, so a second writer gets a 409 instead of rolling a version back. Chunk writes stay unversioned on purpose: after a crash, a re-batched older event must be able to overwrite chunks of a newer event whose version was never recorded.
 3. **Deletes and updates.** Every chunk carries its event's `lsn` in metadata.
    - **Insert / update / snapshot read:** after the version check passes, upsert the new chunk set, then delete-by-filter `doc_id = X AND lsn < incoming` in both stores. Upserting first keeps the document searchable during an update; the filtered delete removes chunks left over from a longer previous version.
    - **Delete:** act on the `op=d` event, which carries the LSN: delete-by-filter `doc_id = X` in both stores, then record `{lsn, deleted: true}`. Ignore the null-value tombstone that follows it; it exists for Kafka log compaction and has no LSN.
@@ -68,17 +69,33 @@ Each phase ends in something runnable and a check we can both verify.
 - Chunk -> embed (batched) -> upsert to OpenSearch and Qdrant with metadata; delete handling; version check against `doc_versions` (decisions #2, #3).
 - Initial snapshot (`op=r`) path works the same as inserts.
 - **Done when:** insert/update/delete in Postgres is reflected in both indexes; replaying a topic produces identical state; feeding an older event after a newer one for the same row leaves the newer state.
+- **Status (2026-10-10): done.** bge-small-en-v1.5 on MPS (577 chunks/s; ~7 ms per changed row). Backfill of 38,570 rows -> 40,674 chunks in ~100s, reconciled exactly across Postgres, OpenSearch and Qdrant. `make smoke` 11/11 with commit->searchable ~0.25-1.4s; stale inserts re-published after an update and after a delete are skipped; `scripts/replay_check.py` passes in both modes (replay over live indexes applies 0 events; a full rebuild matches). Hardened after the pipeline-reviewer and tenant-isolation-auditor reviews: rebalance-safe commits, forward-only `doc_versions` (external versioning), strict delete checks, sanitized errors, rejected TRUNCATE/unknown ops/blank tenant or ACL, startup index checks, unlimited topic retention, localhost-only ports.
 
 ### Phase 2 - Reliability: DLT, retries, schema evolution
-- Retry with backoff, then DLT (`<topic>.dlt`) with headers (error, attempt, original offset).
-- `dlt_replayer` CLI: republishes DLT events to the main topic with their original key; never writes to the stores itself (decision #2).
-- Poison-event, schema-change, and index-outage tests (stop Qdrant, write rows, restart, verify catch-up with no loss).
+- Retry with backoff, then DLT (`<topic>.dlt`) with headers (error, attempt, original offset). Headers carry ids and error types only (as `StoreError`/`BadEvent` messages already do), never row content.
+- `dlt_replayer` CLI: republishes DLT events to the main topic with their original key **and original partition** (librdkafka's default partitioner differs from Kafka Connect's murmur2); never writes to the stores itself (decision #2).
+- **Hide rather than stale** (tenant-isolation audit): when an event that narrows access (delete, tenant change, principal removed; needs the before-image, which `events.py` currently drops) fails or is parked in the DLT, first purge that doc's chunks from every reachable store, then park it. Alert on parked revocations.
+- Guard against a rebuilt Postgres with surviving indexes (ids and LSNs restart, so new rows would be skipped as stale): store the Postgres `system_identifier` with the indexes and refuse to start if it changes.
+- Poison-event, schema-change, and index-outage tests (stop Qdrant, write rows, restart, verify catch-up with no loss). Include a revocation during a store outage, and `ALTER TABLE ADD COLUMN` with the indexer running.
 - Stale-replay tests: (a) park an update in the DLT, apply a newer update, replay -> newer state survives; (b) park an insert, delete the row, replay -> document stays deleted.
+- If the topic ever moves from unlimited retention to compaction, tombstones become the only trace of some deletes: the indexer must then treat a tombstone as "delete doc X" (keeping the stored LSN) instead of ignoring it.
 - **Done when:** the "failed events recoverable from DLQ, no data loss" goal passes as an automated test.
 
 ### Phase 3 - Query API and hybrid retrieval
 - `/search`: parallel BM25 + vector, RRF, filters (tenant, ACL, date range), auth stub (JWT carrying tenant + principals).
 - Baselines selectable by param (`mode=vector|bm25|hybrid`) so eval can compare.
+- Queries to bge-small use its query instruction ("Represent this sentence for searching relevant passages: "); passages are embedded without it.
+- Security requirements from the Phase 1 tenant-isolation audit:
+  - Identity only from a verified JWT (pinned algorithm, `exp` and `aud` checked); missing or blank tenant, or no principals, is a 401. The auth stub runs only behind an explicit dev/test flag.
+  - Principals are `[sub] + ["group:" + g]` in the exact stored case (keyword matching is case-sensitive); reject a `sub` starting with `group:`.
+  - One filter builder in `common/` producing both forms: OpenSearch `bool.filter = [term tenant_id, terms acl, optional range updated_at]`, Qdrant `Filter(must=[MatchValue tenant_id, MatchAny acl, optional DatetimeRange])`. It raises rather than ever returning an empty condition list: an empty `bool.filter` or `must` matches all 40,674 chunks across every tenant.
+  - Query text only in `multi_match` over explicit fields (`title`, `text`, `title.exact`, `text.exact`); never `query_string`/`simple_query_string`. Query `chunks` by exact name, never `*`.
+  - No lookups that bypass filters: OpenSearch get/mget/termvectors/explain/more_like_this by id and Qdrant retrieve/recommend/discover by id. Fetch citations through a filtered search. No suggesters or global aggregations; return ranks, not raw BM25 scores.
+  - Responses carry chunk id, doc id, title, snippet, source and `updated_at`; never `acl` or vectors.
+  - Refuse to serve unless `tenant_id`/`acl` are keyword in OpenSearch and indexed as keyword payloads in Qdrant.
+  - Caches keyed by tenant, sorted principals, query, filters and mode; logs and metric labels carry doc ids only.
+  - Leakage tests over vector, BM25, hybrid and `/answer`, judged by Postgres `doc_id -> tenant/ACL` (HERB has identical texts in several tenants): build a user -> groups directory from each product's team list; adversarial cases (tenant in body/query/header, token without claims, a same-tenant group the caller isn't in, empty-ACL doc, revoked principal with time-to-revocation, deleted doc, `sub="group:X"`); add a synthetic group name shared by two tenants, since HERB's group names are each unique to one tenant.
+  - Optional defence in depth: re-check the final candidates' tenant/ACL against Postgres and drop mismatches.
 - **Done when:** exact-ID queries hit via BM25, paraphrase queries hit via vector, hybrid gets both.
 
 ### Phase 4 - Rerank + grounded answer
@@ -103,14 +120,16 @@ Each phase ends in something runnable and a check we can both verify.
 
 ## 5. Risks
 
-- **Embedding throughput** can dominate freshness: batch embeds, small model, measure early in Phase 1.
+- **Embedding throughput** can dominate freshness: batch embeds, small model, measure early in Phase 1. *Measured: ~7 ms per changed row with bge-small on MPS; not a risk at this scale.*
 - **Debezium snapshot of large tables** floods the indexer: bounded consumer concurrency, snapshot mode configurable.
+- **Snapshot-boundary ordering (open, from the Phase 1 pipeline review):** every `op=r` event carries the snapshot's start LSN, but a transaction that was in flight when the snapshot started is streamed afterwards with its changes' own, *lower* LSNs. Decision #2 then skips it as stale, so the snapshot's older row wins (e.g. an ACL change lost until the row changes again). Within streaming, row locks keep per-row LSNs in commit order, so only the snapshot boundary is affected. Our data was loaded as streamed inserts, not a snapshot, so nothing is affected today. Options before relying on a snapshot: version by commit position (check `source.sequence` / transaction metadata on a live event), or reconcile Postgres against the index after every snapshot and touch rows that differ.
 - **Medium article** wasn't readable to me (403); if it contains benchmark numbers or gotchas you want mirrored, paste the relevant parts.
-- **TOAST columns:** unchanged large text may arrive as an `__debezium_unavailable_value` placeholder on updates. Set `REPLICA IDENTITY FULL` on `documents`.
+- **TOAST columns:** unchanged large text may arrive as an `__debezium_unavailable_value` placeholder on updates. Set `REPLICA IDENTITY FULL` on `documents`. *Verified: a 20 KB body arrives intact on an ACL-only update; the indexer also rejects the placeholder.*
+- **Re-seeding can't narrow ACLs:** `load_herb.py` uses `ON CONFLICT DO NOTHING`, so a stricter ACL rule (e.g. transcripts visible only to participants) needs `DO UPDATE SET tenant_id, acl_principals ... WHERE ... IS DISTINCT FROM EXCLUDED...`, which emits CDC updates the indexer already handles.
 
 ## 6. Open questions (need your call)
 
 1. ~~Dataset: synthetic generated, or a real dataset (e.g. support tickets / wiki / product docs)?~~ Decided: HERB, with CQADupStack to cross-check recall (see `dataset.md`).
-2. Embeddings/reranker local, or hosted APIs?
+2. ~~Embeddings/reranker local, or hosted APIs?~~ Decided for Phase 1: local bge-small-en-v1.5 as planned. A bake-off against newer small models (e.g. Qwen3-Embedding-0.6B, EmbeddingGemma-300M) can run later with `scripts/bench_embed.py` plus recall on HERB; switching means `make reindex`.
 3. Is Python acceptable for all services, or do you want the indexer in Java/Go?
 4. Scope of ACL model: `tenant_id` + flat principal list (proposed), or role hierarchies / row-level groups?

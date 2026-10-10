@@ -27,7 +27,7 @@ Starting or restarting a single project service is allowed only when your task a
 | Service | Host access | Inside the network |
 |---|---|---|
 | Postgres | `localhost:5433` (`POSTGRES_HOST_PORT`) | `postgres:5432` |
-| Kafka | `localhost:9092` | `kafka:29092` |
+| Kafka | `127.0.0.1:9092` (advertised as 127.0.0.1, not localhost) | `kafka:29092` |
 | Schema Registry | `localhost:8081` | |
 | Kafka Connect | `localhost:8083` | |
 | OpenSearch | `localhost:9200` | |
@@ -37,6 +37,9 @@ Starting or restarting a single project service is allowed only when your task a
 
 - Postgres credentials are `app` / `app`, database `appdb`, table `public.documents`.
 - Connector `postgres-documents` uses replication slot `cdc_hybrid_rag` and produces to topic `cdc.public.documents` (Avro). The DLT is `cdc.public.documents.dlt`.
+- All published ports bind to `127.0.0.1` only (no service has authentication). Nothing on another machine can reach them; that's intended.
+- The CDC topic has unlimited retention, set by `scripts/ensure-topics.sh` (run by `make up`). Check with `exec -T kafka kafka-configs --bootstrap-server kafka:29092 --describe --entity-type topics --entity-name cdc.public.documents`.
+- The indexer runs on the host as consumer group `indexer` (`pgrep -f services.indexer`; Homebrew Python shows as `Python`). Indexes: OpenSearch `chunks` and `doc_versions`, Qdrant collection `chunks`.
 - The indexer exposes metrics on host port 8001 and the query API on 8000; Prometheus scrapes them via `host.docker.internal`.
 
 ## Diagnostic commands
@@ -65,6 +68,9 @@ Each line below is the rest of a compose command; prefix it as above.
 5. **Topic missing.** `cdc.public.documents` doesn't exist until the first row is captured, so an empty table means no topic. Broker auto-create is on, so consuming a missing topic creates it (1 partition). That's harmless today but would pre-empt any partition count set later, so check with `kafka-topics --list` before consuming.
 6. **WAL growth.** An inactive or lagging slot retains WAL and grows disk usage.
 7. **Tombstones.** Each delete is followed by a null-value tombstone; consumers must tolerate it.
+8. **Indexer refuses to start, by design.** It exits with an explanation if `doc_versions` exists but a chunk store is missing, if an index mapping drifted (e.g. auto-created), if its committed offset is below Kafka's retained range, or if the Qdrant vector size doesn't match the model. The fix is `make reindex`, which is destructive: recommend it, don't run it.
+9. **Indexer stops on a bad event (`BadEvent`).** Causes: TRUNCATE on `documents`, an unknown op, a blank tenant or ACL entry, or Debezium's TOAST placeholder (check `REPLICA IDENTITY FULL`). The offset isn't committed, so the same event stops it again on restart until fixed (Phase 2 adds a DLT).
+10. **IPv6 "Connection refused" lines from librdkafka.** A client is using `localhost:9092`, which also resolves to `::1`, and nothing listens there. Use `127.0.0.1:9092` (`KAFKA_BOOTSTRAP`).
 
 ## Output
 
