@@ -20,7 +20,12 @@ from services.indexer.dlt import Hider, Parker
 from services.indexer.embedder import Embedder
 from services.indexer.events import BadEvent, ChangeEvent, from_debezium
 from services.indexer.failures import Failure, classify
-from services.indexer.indexes import ensure_indexes, protect_from_auto_create
+from services.indexer.indexes import (
+    check_source,
+    ensure_indexes,
+    postgres_system_id,
+    protect_from_auto_create,
+)
 from services.indexer.loop import Indexer
 from services.indexer.offsets import behind_retention
 from services.indexer.processor import BatchProcessor
@@ -64,6 +69,8 @@ def build_processor() -> BatchProcessor:
     qdrant = QdrantClient(url=settings.qdrant_url, timeout=60)
     created = ensure_indexes(os_client, qdrant, embedder.dims)
     protect_from_auto_create(os_client, settings.chunks_index, settings.versions_index)
+    if check_source(os_client, postgres_system_id()):
+        created.append("doc_versions bound to this Postgres cluster")
     if created:
         log.info("created %s", ", ".join(created))
     log.info("embedding with %s on %s", settings.embedding_model, embedder.device)

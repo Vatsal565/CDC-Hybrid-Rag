@@ -12,7 +12,7 @@ qdrant_client = pytest.importorskip("qdrant_client")
 
 from common.config import settings
 from services.indexer.events import ChangeEvent
-from services.indexer.indexes import IndexStateError, ensure_indexes
+from services.indexer.indexes import IndexStateError, check_source, ensure_indexes
 from services.indexer.processor import BatchProcessor
 from services.indexer.stores import (
     OpenSearchChunks,
@@ -244,5 +244,19 @@ def test_hidden_marker_and_in_place_mapping_upgrade(clients):
         versions.put({7: (199, False, True)})
         doc = os_client.get(index=names["versions_index"], id="7")
         assert doc["_source"]["hidden"] is True and doc["_version"] == 199
+    finally:
+        cleanup(os_client, qdrant, names)
+
+
+def test_version_records_are_bound_to_one_postgres_cluster(clients):
+    os_client, qdrant = clients
+    names = temp_names()
+    try:
+        ensure_indexes(os_client, qdrant, DIMS, **names)
+        index = names["versions_index"]
+        assert check_source(os_client, "7693907864872656934", index) is True  # first use
+        assert check_source(os_client, "7693907864872656934", index) is False  # same cluster
+        with pytest.raises(IndexStateError, match="database was rebuilt"):
+            check_source(os_client, "1111111111111111111", index)  # e.g. pgdata recreated
     finally:
         cleanup(os_client, qdrant, names)

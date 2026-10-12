@@ -151,6 +151,35 @@ def ensure_indexes(
     return created
 
 
+def check_source(
+    os_client: OpenSearch, system_id: str, index: str = settings.versions_index
+) -> bool:
+    """Tie the version records to one Postgres cluster. A rebuilt database restarts ids and
+    LSNs, so its new rows would be skipped as stale against old records (and old chunks would
+    keep their ids). Records the cluster's system_identifier in the index's _meta on first use
+    and refuses if it changes. Returns True if it was recorded just now."""
+    meta = os_client.indices.get_mapping(index=index)[index]["mappings"].get("_meta", {})
+    seen = meta.get("postgres_system_identifier")
+    if seen is None:
+        os_client.indices.put_mapping(
+            index=index, body={"_meta": {**meta, "postgres_system_identifier": system_id}}
+        )
+        return True
+    if seen != system_id:
+        raise IndexStateError(
+            f"{index} was built from Postgres {seen} but now reads from {system_id}: the "
+            f"database was rebuilt, so ids and LSNs restarted; {REBUILD}"
+        )
+    return False
+
+
+def postgres_system_id(dsn: str = settings.postgres_dsn) -> str:
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        return str(conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0])
+
+
 def protect_from_auto_create(os_client: OpenSearch, *names: str) -> None:
     """Stop OpenSearch from re-creating these indexes on a write (default: auto-create any
     index, with a dynamic mapping that turns tenant_id and acl into analyzed text)."""
@@ -206,6 +235,8 @@ def main() -> None:
         print(f"dropped: {', '.join(dropped)}" if dropped else "nothing to drop")
     created = ensure_indexes(os_client, qdrant, Embedder().dims)
     protect_from_auto_create(os_client, settings.chunks_index, settings.versions_index)
+    if check_source(os_client, postgres_system_id()):
+        created.append("doc_versions bound to this Postgres cluster")
     print(f"created: {', '.join(created)}" if created else "all indexes exist and match")
 
 
