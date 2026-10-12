@@ -15,6 +15,7 @@ class Settings:
     versions_index: str = os.getenv("VERSIONS_INDEX", "doc_versions")  # OpenSearch
     qdrant_collection: str = os.getenv("QDRANT_COLLECTION", "chunks")
     indexer_group_id: str = os.getenv("INDEXER_GROUP_ID", "indexer")
+    dlt_replayer_group_id: str = os.getenv("DLT_REPLAYER_GROUP_ID", "dlt-replayer")
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
     embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "64"))
     reranker_model: str = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-base")

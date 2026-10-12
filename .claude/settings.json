@@ -10,6 +10,8 @@
       "Bash(make migrate)",
       "Bash(make indexes)",
       "Bash(make indexer)",
+      "Bash(make dlt-list)",
+      "Bash(.venv/bin/python -m services.dlt_replayer list)",
       "Bash(make logs)",
       "Bash(make lint)",
       "Bash(make test)",

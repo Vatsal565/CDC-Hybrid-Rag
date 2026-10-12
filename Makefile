@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer topics logs lint test smoke
+.PHONY: up down reset register migrate seed indexes reindex indexer dlt-list dlt-replay topics logs lint test smoke
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -28,6 +28,10 @@ reindex:   ## DESTRUCTIVE: drop the indexes + indexer offsets; next `make indexe
 	python -m services.indexer.indexes --drop
 indexer:   ## run the indexer: Kafka CDC events -> OpenSearch + Qdrant (Ctrl-C to stop)
 	python -m services.indexer
+dlt-list:  ## show events parked in the dead-letter topic
+	python -m services.dlt_replayer list
+dlt-replay: ## re-send pending parked events to the CDC topic (ARGS='--doc-id 7 --dry-run')
+	python -m services.dlt_replayer replay $(ARGS)
 topics:
 	$(COMPOSE) exec kafka kafka-topics --bootstrap-server kafka:29092 --list
 logs:

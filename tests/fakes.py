@@ -78,9 +78,10 @@ class FakeConsumer:
 class FakeProducer:
     def __init__(self, failures=0):
         self.failures = failures  # how many flushes report undelivered messages
-        self.pending, self.sent = [], []
+        self.pending, self.sent, self.partitions = [], [], []
 
-    def produce(self, topic, key, value, headers, on_delivery):
+    def produce(self, topic, key, value, headers, on_delivery, partition=None):
+        self.partitions.append(partition)
         self.pending.append((topic, key, value, dict(headers), on_delivery))
 
     def flush(self, timeout):
