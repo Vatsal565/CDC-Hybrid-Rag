@@ -27,9 +27,10 @@ from qdrant_client import QdrantClient
 from common.config import settings
 from services.indexer.embedder import Embedder
 from services.indexer.indexes import ensure_indexes
+from services.indexer.loop import Indexer
 from services.indexer.processor import BatchProcessor
 from services.indexer.stores import OpenSearchChunks, OpenSearchVersions, QdrantChunks
-from services.indexer.worker import Decoder, next_batch
+from services.indexer.worker import Decoder
 
 for noisy in ("httpx", "httpx2"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -60,15 +61,15 @@ def replay(processor: BatchProcessor) -> tuple[int, int, int]:
     marks = {p: consumer.get_watermark_offsets(TopicPartition(topic, p)) for p in parts}
     ends = {p: high for p, (low, high) in marks.items() if high > low}  # skip empty partitions
     consumer.assign([TopicPartition(topic, p, OFFSET_BEGINNING) for p in parts])
-    decode = Decoder(settings.schema_registry_url)
+    # Indexer's batching and decoding, but no commits: this consumer is assigned, not subscribed.
+    reader = Indexer(consumer, Decoder(settings.schema_registry_url), processor)
     messages = applied = skipped = 0
     try:
         while any(
             consumer.position([TopicPartition(topic, p)])[0].offset < end for p, end in ends.items()
         ):
-            batch = next_batch(consumer)
-            events = [e for e in map(decode, batch) if e is not None]
-            result = processor.process(events)
+            batch = reader.next_batch()
+            result = reader.apply(batch)
             messages += len(batch)
             applied += result.applied
             skipped += result.skipped

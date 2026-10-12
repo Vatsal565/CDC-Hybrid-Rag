@@ -18,6 +18,7 @@ from opensearchpy import OpenSearch
 from qdrant_client import QdrantClient, models
 
 from common.config import settings
+from services.indexer.errors import IndexStateError
 
 # Splits on anything except letters, digits, '_' and '-', so ids such as eid_4f30e22e and
 # CUST-0001 stay single tokens. The standard analyzer splits CUST-0001 into "cust", "0001".
@@ -68,10 +69,6 @@ QDRANT_PAYLOAD_INDEXES = {
 }
 
 REBUILD = "stop the indexer, run `make reindex`, then `make indexer` (it replays the topic)"
-
-
-class IndexStateError(RuntimeError):
-    """The indexes can't be trusted as they are."""
 
 
 def check_mapping(os_client: OpenSearch, index: str, body: dict) -> None:

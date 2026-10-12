@@ -9,6 +9,7 @@ from opensearchpy import OpenSearch, helpers
 from qdrant_client import QdrantClient, models
 
 from common.config import settings
+from services.indexer.errors import StoreError
 from services.indexer.events import Chunk
 
 # Qdrant point ids must be unsigned ints or UUIDs, so each chunk id maps to a stable UUID.
@@ -29,10 +30,6 @@ def batched(items: Iterable, n: int) -> Iterator[tuple]:
         yield part
 
 
-class StoreError(RuntimeError):
-    """A store write failed. Messages carry ids and error types, never document content."""
-
-
 def bulk(client: OpenSearch, actions: Iterable[dict], what: str) -> None:
     try:
         helpers.bulk(client, actions)
@@ -44,7 +41,10 @@ def bulk(client: OpenSearch, actions: Iterable[dict], what: str) -> None:
             for item in exc.errors
             for op in item.values()
         ]
-        raise StoreError(f"{what}: {len(failed)} writes failed, e.g. {failed[:5]}") from None
+        raise StoreError(
+            f"{what}: {len(failed)} writes failed, e.g. {failed[:5]}",
+            statuses=[status for _, status, _ in failed],
+        ) from None
 
 
 def chunk_fields(c: Chunk) -> dict:
