@@ -25,6 +25,7 @@ def consumer() -> Consumer:
             "bootstrap.servers": settings.kafka_bootstrap,
             "group.id": settings.dlt_replayer_group_id,
             "enable.auto.commit": False,
+            "auto.offset.reset": "earliest",
         }
     )
 
@@ -79,7 +80,8 @@ def main() -> int:
         if args.dry_run:
             print(f"dry run: would re-send {len(records)} events")
             return 0
-        sent = republish(Producer({"bootstrap.servers": settings.kafka_bootstrap}), records, topic)
+        producer = Producer({"bootstrap.servers": settings.kafka_bootstrap})
+        sent = republish(producer, records, topic, target_topic=settings.cdc_topic)
         if not args.doc_id:
             last = {}
             for r in records:

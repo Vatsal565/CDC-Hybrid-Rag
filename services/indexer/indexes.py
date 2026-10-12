@@ -70,6 +70,12 @@ QDRANT_PAYLOAD_INDEXES = {
 }
 
 REBUILD = "stop the indexer, run `make reindex`, then `make indexer` (it replays the topic)"
+# After a Postgres rebuild the CDC topic still holds the old cluster's events (unlimited
+# retention), so `make reindex` would replay them: everything must start over.
+RESET = (
+    "start everything over: `make reset` (wipes all volumes, including the CDC topic and the "
+    "DLT, which hold the old database's events), then `make up`, `make seed`, `make indexer`"
+)
 
 
 def check_mapping(os_client: OpenSearch, index: str, body: dict) -> list[str]:
@@ -124,7 +130,14 @@ def ensure_indexes(
             created += [
                 f"opensearch/{name} field {f}" for f in check_mapping(os_client, name, body)
             ]
-        else:
+    if not have_versions and _holds_data(os_client, qdrant, chunks_index, collection):
+        # The deletes and hidden markers recorded there are gone: replayed or duplicate events
+        # would be applied blindly, resurrecting deleted docs.
+        raise IndexStateError(
+            f"{versions_index} is missing but the chunk stores hold data; {REBUILD}"
+        )
+    for name, body in ((chunks_index, CHUNKS_INDEX), (versions_index, VERSIONS_INDEX)):
+        if not os_client.indices.exists(index=name):
             os_client.indices.create(index=name, body=body)
             created.append(f"opensearch/{name}")
 
@@ -151,33 +164,59 @@ def ensure_indexes(
     return created
 
 
+def _holds_data(os_client: OpenSearch, qdrant: QdrantClient, chunks: str, collection: str):
+    if os_client.indices.exists(index=chunks) and os_client.count(index=chunks)["count"]:
+        return True
+    return qdrant.collection_exists(collection) and qdrant.count(collection).count > 0
+
+
 def check_source(
-    os_client: OpenSearch, system_id: str, index: str = settings.versions_index
+    os_client: OpenSearch,
+    system_id: str,
+    index: str = settings.versions_index,
+    wal_lsn: int | None = None,
 ) -> bool:
-    """Tie the version records to one Postgres cluster. A rebuilt database restarts ids and
-    LSNs, so its new rows would be skipped as stale against old records (and old chunks would
-    keep their ids). Records the cluster's system_identifier in the index's _meta on first use
-    and refuses if it changes. Returns True if it was recorded just now."""
+    """Tie the version records to one Postgres cluster and its timeline.
+
+    - A rebuilt database restarts ids and LSNs, so its new rows would be skipped as stale
+      against old records. The cluster's system_identifier is recorded in the index's _meta
+      on first use; a different one refuses to start.
+    - A point-in-time restore keeps the identifier but moves the WAL back, with the same
+      effect. If the highest recorded LSN is ahead of Postgres's current WAL position, refuse.
+    Returns True if the identifier was recorded just now."""
     meta = os_client.indices.get_mapping(index=index)[index]["mappings"].get("_meta", {})
     seen = meta.get("postgres_system_identifier")
+    if seen is not None and seen != system_id:
+        raise IndexStateError(
+            f"{index} was built from Postgres {seen} but now reads from {system_id}: the "
+            f"database was rebuilt, so ids and LSNs restarted; {RESET}"
+        )
+    if wal_lsn is not None:
+        os_client.indices.refresh(index=index)
+        agg = os_client.search(
+            index=index, body={"size": 0, "aggs": {"top": {"max": {"field": "lsn"}}}}
+        )["aggregations"]["top"]["value"]
+        if agg is not None and agg > wal_lsn:
+            raise IndexStateError(
+                f"{index} records LSN {int(agg)} but Postgres is at {wal_lsn}: the database "
+                f"went back in time (restored from a backup?); {RESET}"
+            )
     if seen is None:
         os_client.indices.put_mapping(
             index=index, body={"_meta": {**meta, "postgres_system_identifier": system_id}}
         )
         return True
-    if seen != system_id:
-        raise IndexStateError(
-            f"{index} was built from Postgres {seen} but now reads from {system_id}: the "
-            f"database was rebuilt, so ids and LSNs restarted; {REBUILD}"
-        )
     return False
 
 
-def postgres_system_id(dsn: str = settings.postgres_dsn) -> str:
+def postgres_state(dsn: str = settings.postgres_dsn) -> tuple[str, int]:
+    """(system_identifier, current WAL position as an integer, comparable to source.lsn)."""
     import psycopg
 
     with psycopg.connect(dsn) as conn:
-        return str(conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0])
+        sid = conn.execute("SELECT system_identifier FROM pg_control_system()").fetchone()[0]
+        lsn = conn.execute("SELECT pg_current_wal_lsn() - '0/0'::pg_lsn").fetchone()[0]
+    return str(sid), int(lsn)
 
 
 def protect_from_auto_create(os_client: OpenSearch, *names: str) -> None:
@@ -235,7 +274,8 @@ def main() -> None:
         print(f"dropped: {', '.join(dropped)}" if dropped else "nothing to drop")
     created = ensure_indexes(os_client, qdrant, Embedder().dims)
     protect_from_auto_create(os_client, settings.chunks_index, settings.versions_index)
-    if check_source(os_client, postgres_system_id()):
+    system_id, wal_lsn = postgres_state()
+    if check_source(os_client, system_id, wal_lsn=wal_lsn):
         created.append("doc_versions bound to this Postgres cluster")
     print(f"created: {', '.join(created)}" if created else "all indexes exist and match")
 

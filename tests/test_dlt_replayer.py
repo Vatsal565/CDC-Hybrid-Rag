@@ -56,7 +56,10 @@ def test_a_record_without_a_doc_id():
 
 def test_republish_sends_original_bytes_to_the_original_partition():
     producer = FakeProducer()
-    assert republish(producer, [parked(offset=3)], "cdc.public.documents.dlt") == 1
+    assert (
+        republish(producer, [parked(offset=3)], "cdc.public.documents.dlt", "cdc.public.documents")
+        == 1
+    )
     [(topic, key, value, headers)] = producer.sent
     assert (topic, key, value) == ("cdc.public.documents", b"\x00k", b"\x00v")
     assert producer.partitions == [2]
@@ -65,8 +68,16 @@ def test_republish_sends_original_bytes_to_the_original_partition():
 
 def test_republish_raises_unless_every_send_is_acknowledged():
     with pytest.raises(RuntimeError, match="not acknowledged"):
-        republish(FakeProducer(failures=1), [parked()], "dlt")
+        republish(FakeProducer(failures=1), [parked()], "dlt", "cdc.public.documents")
 
 
 def test_record_defaults():
     assert Record(0, 0, None, None).headers == {}
+
+
+def test_republish_refuses_records_from_another_topic():
+    """The destination comes from a header; a forged one must not aim the replayer elsewhere."""
+    producer = FakeProducer()
+    with pytest.raises(ValueError, match="refusing"):
+        republish(producer, [parked()], "dlt", target_topic="some.other.topic")
+    assert producer.sent == []

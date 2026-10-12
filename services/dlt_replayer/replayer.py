@@ -33,8 +33,10 @@ def to_record(msg) -> Record:
     return Record(msg.partition(), msg.offset(), msg.key(), msg.value(), headers)
 
 
-def read(consumer, topic: str, start: dict[int, int], poll=1.0) -> list[Record]:
+def read(consumer, topic: str, start: dict[int, int], poll=1.0, timeout=60.0) -> list[Record]:
     """Every record from `start` (partition -> first offset) to the end as of now."""
+    import time
+
     from confluent_kafka import TopicPartition
 
     ends = {}
@@ -46,7 +48,10 @@ def read(consumer, topic: str, start: dict[int, int], poll=1.0) -> list[Record]:
         return []
     consumer.assign([TopicPartition(topic, p, max(start[p], 0)) for p in ends])
     records, done = [], set()
+    deadline = time.monotonic() + timeout
     while len(done) < len(ends):
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"reading {topic}: no end after {timeout:.0f}s")
         msg = consumer.poll(poll)
         if msg is None:
             continue
@@ -58,8 +63,16 @@ def read(consumer, topic: str, start: dict[int, int], poll=1.0) -> list[Record]:
     return sorted(records, key=lambda r: (r.dlt_partition, r.dlt_offset))
 
 
-def republish(producer, records: list[Record], dlt_topic: str) -> int:
-    """Send each record back to where it came from; raise unless every send is acknowledged."""
+def republish(producer, records: list[Record], dlt_topic: str, target_topic: str) -> int:
+    """Send each record back to where it came from; raise unless every send is acknowledged.
+    Only records that came from `target_topic` are accepted: the destination comes from a
+    header, and anyone able to write the DLT must not be able to aim the replayer elsewhere."""
+    for r in records:
+        if r.origin[0] != target_topic:
+            raise ValueError(
+                f"{dlt_topic}:{r.dlt_partition}:{r.dlt_offset} came from {r.origin[0]!r}, "
+                f"not {target_topic!r}: refusing to replay it"
+            )
     failed: list[str] = []
 
     def delivered(err, _msg):

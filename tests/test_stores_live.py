@@ -260,3 +260,41 @@ def test_version_records_are_bound_to_one_postgres_cluster(clients):
             check_source(os_client, "1111111111111111111", index)  # e.g. pgdata recreated
     finally:
         cleanup(os_client, qdrant, names)
+
+
+def test_a_database_that_went_back_in_time_is_detected(clients):
+    """A point-in-time restore keeps the cluster id but moves the WAL behind recorded LSNs."""
+    os_client, qdrant = clients
+    names = temp_names()
+    try:
+        ensure_indexes(os_client, qdrant, DIMS, **names)
+        index = names["versions_index"]
+        OpenSearchVersions(os_client, index).put({7: (5000, False)})
+        assert check_source(os_client, "42", index, wal_lsn=9000) is True
+        with pytest.raises(IndexStateError, match="back in time"):
+            check_source(os_client, "42", index, wal_lsn=4000)
+    finally:
+        cleanup(os_client, qdrant, names)
+
+
+def test_missing_doc_versions_with_data_in_the_stores_refuses(clients):
+    """The deletes recorded there would be gone: replays would resurrect deleted docs."""
+    os_client, qdrant = clients
+    names = temp_names()
+    try:
+        ensure_indexes(os_client, qdrant, DIMS, **names)
+        proc = BatchProcessor(
+            [
+                OpenSearchChunks(os_client, names["chunks_index"]),
+                QdrantChunks(qdrant, names["collection"]),
+            ],
+            OpenSearchVersions(os_client, names["versions_index"]),
+            embed=fake_embed,
+        )
+        proc.process([event(100, "c", "some text")])
+        os_client.indices.delete(index=names["versions_index"])
+        os_client.indices.refresh(index=names["chunks_index"])
+        with pytest.raises(IndexStateError, match="is missing but the chunk stores hold data"):
+            ensure_indexes(os_client, qdrant, DIMS, **names)
+    finally:
+        cleanup(os_client, qdrant, names)

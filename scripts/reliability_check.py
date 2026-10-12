@@ -247,7 +247,7 @@ def main() -> int:
         finally:
             c.close()
         if records:
-            republish(source.producer, records, dlt)
+            republish(source.producer, records, dlt, target_topic=topic)
             replayed_to[0] = records[-1].dlt_offset + 1
         return len(records)
 

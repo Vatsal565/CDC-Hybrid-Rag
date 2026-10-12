@@ -14,12 +14,13 @@ COMPOSE=(docker compose -f "$ROOT/docker/docker-compose.yml" --env-file "$ROOT/.
 CDC="${CDC_TOPIC:-cdc.public.documents}"
 DLT="${DLT_TOPIC:-cdc.public.documents.dlt}"
 
-for topic in "$CDC" "$DLT"; do
+# The DLT also accepts records up to 2 MB: a ~1 MB CDC record plus parking headers.
+for spec in "$CDC:retention.ms=-1,retention.bytes=-1" \
+            "$DLT:retention.ms=-1,retention.bytes=-1,max.message.bytes=2097152"; do
+  topic="${spec%%:*}"; config="${spec#*:}"
   "${COMPOSE[@]}" exec -T kafka kafka-topics --bootstrap-server kafka:29092 --create \
-    --if-not-exists --topic "$topic" --partitions 1 --replication-factor 1 \
-    --config retention.ms=-1 --config retention.bytes=-1 >/dev/null
+    --if-not-exists --topic "$topic" --partitions 1 --replication-factor 1 >/dev/null
   "${COMPOSE[@]}" exec -T kafka kafka-configs --bootstrap-server kafka:29092 --alter \
-    --entity-type topics --entity-name "$topic" \
-    --add-config retention.ms=-1,retention.bytes=-1 >/dev/null
-  echo "topic $topic: retention unlimited"
+    --entity-type topics --entity-name "$topic" --add-config "$config" >/dev/null
+  echo "topic $topic: $config"
 done

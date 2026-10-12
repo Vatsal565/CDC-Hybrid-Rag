@@ -10,6 +10,7 @@ import logging
 import signal
 
 from confluent_kafka import Consumer, Message, Producer, TopicPartition
+from confluent_kafka.admin import AdminClient, ConfigResource, NewTopic, ResourceType
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
@@ -19,12 +20,13 @@ from qdrant_client import QdrantClient
 from common.config import settings
 from services.indexer.dlt import Hider, Parker, replayed
 from services.indexer.embedder import Embedder
+from services.indexer.errors import IndexStateError
 from services.indexer.events import BadEvent, ChangeEvent, from_debezium
 from services.indexer.failures import Failure, classify
 from services.indexer.indexes import (
     check_source,
     ensure_indexes,
-    postgres_system_id,
+    postgres_state,
     protect_from_auto_create,
 )
 from services.indexer.loop import Indexer
@@ -83,7 +85,8 @@ def build_processor() -> BatchProcessor:
     qdrant = QdrantClient(url=settings.qdrant_url, timeout=60)
     created = ensure_indexes(os_client, qdrant, embedder.dims)
     protect_from_auto_create(os_client, settings.chunks_index, settings.versions_index)
-    if check_source(os_client, postgres_system_id()):
+    system_id, wal_lsn = postgres_state()
+    if check_source(os_client, system_id, wal_lsn=wal_lsn):
         created.append("doc_versions bound to this Postgres cluster")
     if created:
         log.info("created %s", ", ".join(created))
@@ -120,7 +123,36 @@ class Assignment:
             raise RuntimeError(self.problem)
 
 
+DLT_MAX_BYTES = 2 * 1024 * 1024  # a ~1 MB CDC record plus DLT headers
+
+
+def ensure_dlt_topic(topic: str = settings.dlt_topic) -> None:
+    """Parked events must outlive any outage until someone replays them. If the indexer started
+    before ensure-topics.sh, broker auto-create would give the DLT 7-day retention, so create
+    it here when missing, and refuse to run on a DLT that would expire or reject records."""
+    admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap})
+    configs = {
+        "retention.ms": "-1",
+        "retention.bytes": "-1",
+        "max.message.bytes": str(DLT_MAX_BYTES),
+    }
+    if topic not in admin.list_topics(timeout=10).topics:
+        admin.create_topics([NewTopic(topic, 1, 1, config=configs)])[topic].result()
+        log.info("created DLT topic %s", topic)
+        return
+    resource = ConfigResource(ResourceType.TOPIC, topic)
+    actual = admin.describe_configs([resource])[resource].result()
+    retention = actual["retention.ms"].value
+    max_bytes = int(actual["max.message.bytes"].value)
+    if retention != "-1" or max_bytes < DLT_MAX_BYTES:
+        raise IndexStateError(
+            f"DLT topic {topic} has retention.ms={retention}, max.message.bytes={max_bytes}; "
+            f"parked events could expire or be rejected: run scripts/ensure-topics.sh"
+        )
+
+
 def run() -> None:
+    ensure_dlt_topic()
     processor = build_processor()
     consumer = Consumer(
         {
@@ -151,7 +183,7 @@ def run() -> None:
             "acks": "all",
             "enable.idempotence": True,
             # A CDC record can be up to ~1 MB (Connect's max.request.size) plus DLT headers.
-            "message.max.bytes": 2 * 1024 * 1024,
+            "message.max.bytes": DLT_MAX_BYTES,
         }
     )
     indexer = Indexer(
