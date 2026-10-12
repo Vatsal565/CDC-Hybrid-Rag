@@ -14,3 +14,12 @@ class StoreError(RuntimeError):
 
 class IndexStateError(RuntimeError):
     """The indexes can't be trusted as they are."""
+
+
+class DeliveryFailed(RuntimeError):
+    """A DLT write wasn't acknowledged. Systemic: retry the batch, commit nothing."""
+
+
+class BatchUnprocessable(RuntimeError):
+    """Every event in a multi-event batch failed on its own, so the cause is not the events
+    (e.g. a code or model problem). Systemic: retry rather than park the whole batch."""

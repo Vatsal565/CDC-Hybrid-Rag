@@ -8,7 +8,7 @@ and only for partitions this instance still owns.
 import logging
 import signal
 
-from confluent_kafka import Consumer, Message, TopicPartition
+from confluent_kafka import Consumer, Message, Producer, TopicPartition
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
@@ -16,8 +16,10 @@ from opensearchpy import OpenSearch
 from qdrant_client import QdrantClient
 
 from common.config import settings
+from services.indexer.dlt import Parker
 from services.indexer.embedder import Embedder
-from services.indexer.events import ChangeEvent, from_debezium
+from services.indexer.events import BadEvent, ChangeEvent, from_debezium
+from services.indexer.failures import Failure, classify
 from services.indexer.indexes import ensure_indexes, protect_from_auto_create
 from services.indexer.loop import Indexer
 from services.indexer.offsets import behind_retention
@@ -33,11 +35,26 @@ class Decoder:
         self.key_de, self.value_de = AvroDeserializer(registry), AvroDeserializer(registry)
 
     def __call__(self, msg: Message) -> ChangeEvent | None:
+        """A malformed message becomes a BadEvent (parked, with its doc id when the key is
+        readable); a Schema Registry outage propagates as a systemic error and is retried."""
         topic = msg.topic()
-        key = self.key_de(msg.key(), SerializationContext(topic, MessageField.KEY))
+        try:
+            key = self.key_de(msg.key(), SerializationContext(topic, MessageField.KEY))
+        except Exception as exc:
+            if classify(exc) is not Failure.POISON:
+                raise
+            raise BadEvent(f"key can't be decoded ({type(exc).__name__})") from None
         value = None
         if msg.value() is not None:
-            value = self.value_de(msg.value(), SerializationContext(topic, MessageField.VALUE))
+            try:
+                value = self.value_de(msg.value(), SerializationContext(topic, MessageField.VALUE))
+            except Exception as exc:
+                if classify(exc) is not Failure.POISON:
+                    raise
+                doc_id = key.get("id") if isinstance(key, dict) else None
+                raise BadEvent(
+                    f"value can't be decoded ({type(exc).__name__})", doc_id=doc_id
+                ) from None
         return from_debezium(key, value)
 
 
@@ -107,10 +124,18 @@ def run() -> None:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
+    dlt_producer = Producer(
+        {
+            "bootstrap.servers": settings.kafka_bootstrap,
+            "acks": "all",
+            "enable.idempotence": True,
+        }
+    )
     indexer = Indexer(
         consumer,
         Decoder(settings.schema_registry_url),
         processor,
+        parker=Parker(dlt_producer, settings.dlt_topic),
         stopping=lambda: stopping,
         check=assignment.check,
     )
@@ -121,9 +146,10 @@ def run() -> None:
         consumer.close()
         t = indexer.totals
         log.info(
-            "stopped: %d messages, %d applied, %d chunks, %d retries",
+            "stopped: %d messages, %d applied, %d chunks, %d parked, %d retries",
             t.messages,
             t.applied,
             t.chunks,
+            t.parked,
             t.retries,
         )

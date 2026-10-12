@@ -11,7 +11,12 @@ Client libraries are imported only if installed, so this module and its tests ru
 
 from enum import Enum
 
-from services.indexer.errors import IndexStateError, StoreError
+from services.indexer.errors import (
+    BatchUnprocessable,
+    DeliveryFailed,
+    IndexStateError,
+    StoreError,
+)
 from services.indexer.events import BadEvent
 
 
@@ -37,6 +42,10 @@ def _optional(module: str, *names: str) -> tuple:
 )
 (KafkaException,) = _optional("confluent_kafka", "KafkaException")
 (SerializationError,) = _optional("confluent_kafka.serialization", "SerializationError")
+(SchemaRegistryError,) = _optional("confluent_kafka.schema_registry.error", "SchemaRegistryError")
+# The Schema Registry client uses a vendored httpx ("httpx2"); qdrant-client uses httpx.
+(HttpxTransportError,) = _optional("httpx", "TransportError")
+(Httpx2TransportError,) = _optional("httpx2", "TransportError")
 
 
 def _status_kind(status: object) -> Failure:
@@ -50,6 +59,8 @@ def _status_kind(status: object) -> Failure:
 def classify(exc: BaseException) -> Failure:
     if isinstance(exc, IndexStateError):
         return Failure.FATAL
+    if isinstance(exc, (DeliveryFailed, BatchUnprocessable)):
+        return Failure.SYSTEMIC
     if isinstance(exc, BadEvent):
         return Failure.FATAL if exc.fatal else Failure.POISON
     if isinstance(exc, StoreError):
@@ -64,11 +75,17 @@ def classify(exc: BaseException) -> Failure:
         return _status_kind(getattr(exc, "status_code", None))
     if isinstance(exc, QdrantUnexpectedResponse):
         return _status_kind(getattr(exc, "status_code", None))
+    # SerializationError (malformed message bytes) subclasses KafkaException: check it first,
+    # or a bad message would be retried forever as if Kafka were down.
+    if isinstance(exc, SerializationError):
+        return Failure.POISON
     if isinstance(exc, KafkaException):
         error = exc.args[0] if exc.args else None
         return Failure.FATAL if getattr(error, "fatal", lambda: False)() else Failure.SYSTEMIC
-    if isinstance(exc, SerializationError):
-        return Failure.POISON
+    if isinstance(exc, SchemaRegistryError):  # e.g. 404: the message names an unknown schema
+        return _status_kind(getattr(exc, "http_status_code", None))
+    if isinstance(exc, (HttpxTransportError, Httpx2TransportError)):
+        return Failure.SYSTEMIC  # e.g. Schema Registry unreachable
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return Failure.SYSTEMIC
     return Failure.POISON  # an unknown error on one event; isolation decides (see loop.py)

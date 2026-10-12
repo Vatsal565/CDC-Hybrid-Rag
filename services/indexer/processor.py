@@ -40,6 +40,7 @@ class BatchResult:
     received: int = 0
     applied: int = 0
     skipped: int = 0  # superseded within the batch, or not newer than the stored version
+    parked: int = 0  # sent to the DLT (set by loop.Indexer)
     deleted: int = 0
     chunks: int = 0
     max_lag_ms: float = 0.0  # commit in Postgres -> written to both stores (excludes op=r)

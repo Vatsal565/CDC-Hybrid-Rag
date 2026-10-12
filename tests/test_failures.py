@@ -38,6 +38,19 @@ def test_client_library_errors():
     assert classify(kafka.KafkaException(transport)) is Failure.SYSTEMIC
 
 
+def test_decode_errors_bad_message_vs_registry_down():
+    """Exception types observed live from AvroDeserializer (confluent-kafka 2.16)."""
+    serialization = pytest.importorskip("confluent_kafka.serialization")
+    registry = pytest.importorskip("confluent_kafka.schema_registry.error")
+    httpx2 = pytest.importorskip("httpx2")
+    malformed = serialization.SerializationError("Unexpected magic byte")
+    assert classify(malformed) is Failure.POISON  # a KafkaException subclass, yet not an outage
+    unknown_schema = registry.SchemaRegistryError(404, 40403, "Schema not found")
+    assert classify(unknown_schema) is Failure.POISON
+    assert classify(registry.SchemaRegistryError(503, 50003, "down")) is Failure.SYSTEMIC
+    assert classify(httpx2.ConnectError("All connection attempts failed")) is Failure.SYSTEMIC
+
+
 def test_describe_never_repeats_arbitrary_exception_text():
     secret = "Q3 pricing: Enterprise plan costs 40 USD"
     assert describe(KeyError(secret)) == "KeyError"
