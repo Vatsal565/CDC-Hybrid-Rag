@@ -11,12 +11,18 @@ Scenarios, each checked against a model of what the indexes must hold:
   2. poison + replay  a rejected update, a malformed message and a blank-tenant update are
                       parked and their docs hidden while the rest of the batch applies; after
                       the fix, replay recovers the rejected one, the bad data is parked again
-  3. stale replay     a parked update replayed after a newer one is skipped; a parked insert
-                      replayed after a delete stays deleted
-  4. outage           Qdrant stopped: the indexer pauses (no commit, nothing parked) while an
-                      ACL is narrowed and docs change; once Qdrant is back everything lands
-  5. schema change    (live stack, needs `make indexer` running) ADD COLUMN mid-stream, then
-                      DROP COLUMN; events keep flowing. Skip with --skip-schema-change.
+  3. stale replay     a parked update replayed after a newer one is skipped; a parked update
+                      or insert replayed after a delete stays deleted
+  4. unrecognised    an unknown error (a model or code fault) is retried before parking: a
+                      transient one is applied with nothing parked; a persistent one is parked
+                      after 5 retries, and replay recovers it once fixed
+  5. Qdrant outage    the indexer pauses (no commit, nothing parked) while an ACL is narrowed
+                      and docs change; once Qdrant is back everything lands
+  6. OpenSearch out   the same with OpenSearch stopped and restarting (shard recovery included)
+  7. schema change    (live stack, needs `make indexer` running) ADD COLUMN mid-stream, then
+                      DROP COLUMN; events keep flowing into both stores. Skip with
+                      --skip-schema-change.
+  Both outages also briefly pause the live indexer, which resumes by itself.
 
 Usage: python scripts/reliability_check.py [--skip-schema-change]   exit 0 = all PASS
 """
@@ -56,17 +62,36 @@ COMPOSE += ["--env-file", str(ROOT / ".env")]
 log = logging.getLogger("reliability")
 for noisy in ("httpx", "httpx2", "sentence_transformers"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
+logging.getLogger("opensearch").setLevel(logging.ERROR)  # a traceback per failed request
 
 
-class Rejecting:
-    """Wraps a store; rejects upserts touching `docs` like a store refusing a document (4xx)."""
+class Faults:
+    """What the injected faults do. `rejected` docs get a recognised error (a store's 4xx);
+    `broken` maps a doc to how many more writes fail with an unrecognised one (a model or code
+    fault, e.g. RuntimeError); -1 means always."""
 
-    def __init__(self, store, docs: set[int]):
-        self.store, self.docs = store, docs
+    def __init__(self):
+        self.rejected: set[int] = set()
+        self.broken: dict[int, int] = {}
+
+    def check(self, chunks) -> None:
+        docs = {c.doc_id for c in chunks}
+        if docs & self.rejected:
+            raise StoreError("injected rejection", statuses=(400,))
+        for d in docs & set(self.broken):
+            if self.broken[d] != 0:
+                self.broken[d] -= 1 if self.broken[d] > 0 else 0
+                raise RuntimeError("injected model fault")
+
+
+class Faulty:
+    """Wraps a store so upserts fail as `faults` says."""
+
+    def __init__(self, store, faults: Faults):
+        self.store, self.faults = store, faults
 
     def upsert(self, chunks, vectors):
-        if any(c.doc_id in self.docs for c in chunks):
-            raise StoreError("injected rejection", statuses=(400,))
+        self.faults.check(chunks)
         self.store.upsert(chunks, vectors)
 
     def delete_older(self, docs):
@@ -191,10 +216,11 @@ def main() -> int:
     embedder = Embedder()
     ensure_indexes(os_client, qdrant, embedder.dims, **names)
 
-    rejected: set[int] = set()
+    faults = Faults()
+    rejected = faults.rejected
     stores = [
-        Rejecting(OpenSearchChunks(os_client, names["chunks_index"]), rejected),
-        Rejecting(QdrantChunks(qdrant, names["collection"]), rejected),
+        Faulty(OpenSearchChunks(os_client, names["chunks_index"]), faults),
+        Faulty(QdrantChunks(qdrant, names["collection"]), faults),
     ]
     versions = OpenSearchVersions(os_client, names["versions_index"])
     consumer = Consumer(
@@ -206,8 +232,14 @@ def main() -> int:
         }
     )
     consumer.subscribe([topic])
+    producer_conf = {  # as in services/indexer/worker.py
+        "bootstrap.servers": settings.kafka_bootstrap,
+        "acks": "all",
+        "enable.idempotence": True,
+        "message.max.bytes": 2 * 1024 * 1024,
+    }
     parker = Parker(
-        Producer({"bootstrap.servers": settings.kafka_bootstrap, "acks": "all"}),
+        Producer(producer_conf),
         dlt,
         hider=Hider(stores, versions),
     )
@@ -220,7 +252,7 @@ def main() -> int:
     source = Source(topic, registry, template_event(registry))
     check, expected = Check(), {}  # doc_id -> (body, acl) the indexes must show, or None
     replayed_to = {0: 0}
-    qdrant_stopped = False
+    qdrant_stopped = opensearch_stopped = False
 
     def end_offset(t: str) -> int:
         return consumer.get_watermark_offsets(TopicPartition(t, 0), timeout=10)[1]
@@ -321,25 +353,58 @@ def main() -> int:
         check(len(dlt_records()) == 5, "the malformed and blank-tenant events were parked again")
         check(not reconciled([22, 23]), "docs 22 and 23 stay hidden until their data is fixed")
 
+        put(22, "u", "doc 22 fixed at the source")
+        drain()
+        replay_pending()  # re-sends the re-parked undecodable copy of doc 22's old event
+        drain()
+        check(not reconciled([22, 23]), "a replayed undecodable copy doesn't re-hide doc 22")
+
         print("3. stale replays through the DLT", flush=True)
         put(30, "c", "doc 30 v1")
         put(31, "c", "doc 31 v1")
         drain()
-        rejected.update({30, 31})
+        rejected.update({30, 31, 32})
         source.send(30, "u", source.row(30, "doc 30 v2 (parked)"))
         source.send(31, "u", source.row(31, "doc 31 v2 (parked)"))
+        source.send(32, "c", source.row(32, "doc 32 inserted (parked)"))
         drain()
-        rejected.difference_update({30, 31})
+        rejected.difference_update({30, 31, 32})
         put(30, "u", "doc 30 v3, newer than the parked update")
         source.send(31, "d")
-        expected[31] = None
+        source.send(32, "d")
+        expected[31] = expected[32] = None
         drain()
         replay_pending()
         drain()
         check(not reconciled([30]), "replayed older update skipped: doc 30 keeps v3")
         check(not reconciled([31]), "replayed update after a delete skipped: doc 31 stays deleted")
+        check(not reconciled([32]), "replayed insert after a delete skipped: doc 32 stays deleted")
 
-        print("4. outage: Qdrant stopped while docs change and an ACL is narrowed", flush=True)
+        print("4. unrecognised errors are retried before anything is parked", flush=True)
+        put(50, "c", "doc 50 v1")
+        put(51, "c", "doc 51 v1")
+        drain()
+        parked_before = len(dlt_records())
+        faults.broken[50] = 3  # e.g. the GPU out of memory for a moment
+        put(50, "u", "doc 50 v2, written through a transient fault")
+        drain()
+        check(not reconciled([50]), "a transient unrecognised error: retried, then applied")
+        check(len(dlt_records()) == parked_before, "and nothing was parked or hidden for it")
+        faults.broken[51] = -1  # persistent
+        source.send(51, "u", source.row(51, "doc 51 v2 (persistent fault)"))
+        drain()
+        parked51 = [r for r in dlt_records() if r.doc_id == 51]
+        attempts = parked51[0].headers.get("dlt.attempts") if parked51 else None
+        check(attempts == "6", f"a persistent one is parked after 5 retries (attempts={attempts})")
+        expected[51] = None
+        check(not reconciled([51]), "and doc 51 is hidden meanwhile")
+        del faults.broken[51]
+        replay_pending()
+        drain()
+        expected[51] = ("doc 51 v2 (persistent fault)", ("group:Rel",))
+        check(not reconciled([51]), "after the fix, replay applies it: no data loss")
+
+        print("5. outage: Qdrant stopped while docs change and an ACL is narrowed", flush=True)
         put(40, "c", "doc 40 shared with two groups", acl=("group:A", "group:B"))
         drain()
         parked_before, retries_before = len(dlt_records()), indexer.totals.retries
@@ -367,7 +432,7 @@ def main() -> int:
         restorer.start()
         drain(timeout=180)
         restorer.join()
-        qdrant_stopped = False
+        qdrant_stopped = opensearch_stopped = False
         check(observed["committed"] < observed["end"], "nothing committed while Qdrant was down")
         check(observed["parked"] == parked_before, "nothing parked because of the outage")
         check(indexer.totals.retries > retries_before, "the indexer retried with backoff")
@@ -377,12 +442,46 @@ def main() -> int:
             "group:A revoked in Qdrant too",
         )
 
+        print("6. outage: OpenSearch stopped (and restarting) while docs change", flush=True)
+        parked_before, retries_before = len(dlt_records()), indexer.totals.retries
+        compose("stop", "opensearch")
+        opensearch_stopped = True
+        for d in range(8, 13):
+            put(d, "u", f"doc {d} written while OpenSearch was down")
+        observed = {}
+
+        def bring_back_opensearch():
+            time.sleep(8)
+            probe = Consumer({"bootstrap.servers": settings.kafka_bootstrap, "group.id": group})
+            try:
+                tp = TopicPartition(topic, 0)
+                observed["committed"] = max(probe.committed([tp], timeout=10)[0].offset, 0)
+                observed["end"] = probe.get_watermark_offsets(tp, timeout=10)[1]
+            finally:
+                probe.close()
+            observed["parked"] = len(dlt_records())
+            compose("start", "opensearch")
+
+        restorer = threading.Thread(target=bring_back_opensearch)
+        restorer.start()
+        drain(timeout=300)  # includes OpenSearch's restart and shard recovery
+        restorer.join()
+        opensearch_stopped = False
+        check(
+            observed["committed"] < observed["end"], "nothing committed while OpenSearch was down"
+        )
+        check(observed["parked"] == parked_before, "nothing parked because of the outage")
+        check(indexer.totals.retries > retries_before, "the indexer retried with backoff")
+        check(not reconciled(range(8, 13)), "after recovery: all changes in both stores")
+
         if not args.skip_schema_change:
-            print("5. schema change mid-stream (live stack)", flush=True)
+            print("7. schema change mid-stream (live stack)", flush=True)
             schema_change(check)
     finally:
         if qdrant_stopped:
             compose("start", "qdrant")
+        if opensearch_stopped:
+            compose("start", "opensearch")
         consumer.close()
         for f in admin.delete_topics([topic, dlt]).values():
             f.result()
@@ -409,13 +508,20 @@ def schema_change(check: Check) -> None:
     import psycopg
 
     os_client = OpenSearch(settings.opensearch_url)
+    qdrant = QdrantClient(url=settings.qdrant_url)
 
     def indexed(doc_id: int, timeout: float = 20) -> bool:
+        """In both stores."""
+        match = models.Filter(
+            must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))]
+        )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             os_client.indices.refresh(index=settings.chunks_index)
             body = {"query": {"term": {"doc_id": doc_id}}}
-            if os_client.count(index=settings.chunks_index, body=body)["count"]:
+            in_os = os_client.count(index=settings.chunks_index, body=body)["count"]
+            in_qd = qdrant.count(settings.qdrant_collection, count_filter=match).count
+            if in_os and in_qd:
                 return True
             time.sleep(0.5)
         return False
