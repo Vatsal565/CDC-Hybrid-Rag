@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import pytest
 
 from services.indexer.dlt import Hider, Parker
+from services.indexer.errors import StoreError
 from services.indexer.events import BadEvent, ChangeEvent
 from services.indexer.loop import Indexer
 from services.indexer.processor import BatchProcessor, BatchResult
@@ -246,3 +247,16 @@ def test_retrying_after_an_unacknowledged_dlt_write_does_not_trip_the_version_gu
     assert ix.totals.retries == 1
     assert env.versions.records[7] == (199, False, True)
     assert len(env.producer.sent) == 1
+
+
+def test_a_batch_where_every_event_is_known_bad_is_parked_not_retried_forever():
+    """Found by the reliability check: two rejected docs in one batch used to look systemic
+    and were retried endlessly, blocking the pipeline (e.g. a bulk update breaking many rows)."""
+    consumer = FakeConsumer([Msg(0, 0), Msg(0, 1)])
+    proc = PickyProcessor(bad={0, 1}, error=lambda doc: StoreError("rejected", statuses=(400,)))
+    producer = FakeProducer()
+    ix = indexer(consumer, proc, producer)
+    assert ix.step() is True
+    assert ix.totals.retries == 0
+    assert len(producer.sent) == 2
+    assert consumer.commits == [[TP("cdc", 0, 2)]]

@@ -91,6 +91,21 @@ def classify(exc: BaseException) -> Failure:
     return Failure.POISON  # an unknown error on one event; isolation decides (see loop.py)
 
 
+def unexplained(exc: BaseException) -> bool:
+    """True if classify only guessed POISON because it didn't recognise the error. Known
+    bad-event errors (BadEvent, a 4xx from a store, malformed or unknown-schema messages) are
+    poison even when every event of a batch has one, e.g. a bulk update that broke many rows."""
+    recognised = (
+        BadEvent,
+        StoreError,
+        OSTransportError,
+        QdrantUnexpectedResponse,
+        SerializationError,
+        SchemaRegistryError,
+    )
+    return classify(exc) is Failure.POISON and not isinstance(exc, recognised)
+
+
 def describe(exc: BaseException) -> str:
     """Content-free description for logs and DLT headers. BadEvent and StoreError messages
     are written without row content; for anything else only the type is safe to repeat."""

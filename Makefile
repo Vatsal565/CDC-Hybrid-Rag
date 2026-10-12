@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer dlt-list dlt-replay topics logs lint test smoke
+.PHONY: up down reset register migrate seed indexes reindex indexer dlt-list dlt-replay reliability topics logs lint test smoke
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -42,3 +42,5 @@ test:
 	pytest
 smoke:     ## insert/update/delete a row and verify the CDC events in Kafka
 	python scripts/smoke.py
+reliability: ## Phase 2 check on throwaway topics/indexes; briefly STOPS Qdrant; needs `make indexer` for the schema-change step
+	python scripts/reliability_check.py $(ARGS)

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from services.indexer.dlt import Parked
 from services.indexer.errors import BatchUnprocessable
-from services.indexer.failures import Failure, classify, describe
+from services.indexer.failures import Failure, classify, describe, unexplained
 from services.indexer.offsets import next_offsets, owned
 from services.indexer.processor import BatchResult
 
@@ -126,14 +126,14 @@ class Indexer:
         """Apply events one at a time to find those that fail on their own. Version checks
         make one-at-a-time equivalent to the batch (highest LSN per doc still wins)."""
         total = BatchResult(received=len(decoded))
-        failed = 0
+        errors = []
         for msg, event in decoded:
             try:
                 r = self.processor.process([event])
             except Exception as exc:
                 if not self._poison(exc):
                     raise
-                failed += 1
+                errors.append(exc)
                 parked.append(Parked(msg, exc, event.doc_id, event.lsn))
                 continue
             total.applied += r.applied
@@ -141,8 +141,11 @@ class Indexer:
             total.deleted += r.deleted
             total.chunks += r.chunks
             total.max_lag_ms = max(total.max_lag_ms, r.max_lag_ms)
-        if len(decoded) > 1 and failed == len(decoded):
-            raise BatchUnprocessable(f"all {failed} events failed on their own")
+        # Every event failing alone with an error nobody recognises points at the indexer, not
+        # the events (a code or model fault): retry rather than park and hide the whole batch.
+        # Recognised bad-event errors stay poison however many there are.
+        if len(decoded) > 1 and len(errors) == len(decoded) and all(map(unexplained, errors)):
+            raise BatchUnprocessable(f"all {len(errors)} events failed on their own")
         return total
 
     def step(self) -> bool:
