@@ -17,9 +17,15 @@ class IndexStateError(RuntimeError):
 
 
 class DeliveryFailed(RuntimeError):
-    """A DLT write wasn't acknowledged. Systemic: retry the batch, commit nothing."""
+    """A DLT write wasn't acknowledged. Retriable errors are systemic (retry the batch, commit
+    nothing); a permanent one, e.g. a record over the size limit, is fatal: retrying can't help."""
+
+    def __init__(self, message: str, permanent: bool = False):
+        super().__init__(message)
+        self.permanent = permanent
 
 
-class BatchUnprocessable(RuntimeError):
-    """Every event in a multi-event batch failed on its own, so the cause is not the events
-    (e.g. a code or model problem). Systemic: retry rather than park the whole batch."""
+class UnexplainedFailure(RuntimeError):
+    """An error the classifier doesn't recognise, while its retry budget lasts. Systemic: it may
+    be the indexer (a model or code fault), not the event, so retry before parking anything.
+    The message names only the original exception type."""

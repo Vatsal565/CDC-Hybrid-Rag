@@ -27,6 +27,7 @@ class ChangeEvent:
     lsn: int  # source.lsn: the version, per implementation_plan.md decision #2
     ts_ms: int  # source.ts_ms: commit time in Postgres (snapshot read time for op=r)
     row: dict | None  # after-image for c/u/r; None for d
+    replayed: bool = False  # re-sent from the DLT (its ts_ms is the original commit time)
 
 
 @dataclass(frozen=True)

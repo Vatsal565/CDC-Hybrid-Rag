@@ -1,5 +1,6 @@
 import pytest
 
+from services.indexer.errors import StoreError
 from services.indexer.events import UNAVAILABLE, BadEvent, ChangeEvent, from_debezium
 from services.indexer.processor import BatchProcessor
 from tests.fakes import FakeChunks, FakeVersions
@@ -90,16 +91,34 @@ def test_highest_lsn_in_a_batch_wins_regardless_of_order(env, order):
     assert versions.records[1] == (30, False)
 
 
-def test_version_record_is_written_last(env):
+def test_each_store_is_completed_before_the_next_and_the_version_written_last(env):
+    """Upsert then delete-older per store: a store that took the new version is complete even
+    if the next store is down (no leftover chunks, no pending delete)."""
     proc, _, _, _, log = env
     proc.process([upsert(10, "x", op="c")])
     assert log == [
         "os.upsert",
-        "qdrant.upsert",
         "os.delete_older",
+        "qdrant.upsert",
         "qdrant.delete_older",
         "versions.put",
     ]
+
+
+class RacedVersions(FakeVersions):
+    """Another writer records a newer version between our version check and our write."""
+
+    def put(self, versions):
+        raise StoreError("doc_versions put", statuses=(409,))
+
+
+def test_a_version_conflict_hides_the_docs_before_stopping():
+    """A 409 means another writer is ahead and our older chunks may cover its newer ones."""
+    os_, qd = FakeChunks("os"), FakeChunks("qdrant")
+    proc = BatchProcessor([os_, qd], RacedVersions(), embed=lambda t: [[0.0]] * len(t))
+    with pytest.raises(StoreError):
+        proc.process([upsert(40, "possibly older than the other writer's version", op="c")])
+    assert os_.doc(1) == qd.doc(1) == []
 
 
 def test_failure_in_one_store_leaves_version_unwritten_so_retry_applies():

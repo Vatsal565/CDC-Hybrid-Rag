@@ -12,10 +12,10 @@ Client libraries are imported only if installed, so this module and its tests ru
 from enum import Enum
 
 from services.indexer.errors import (
-    BatchUnprocessable,
     DeliveryFailed,
     IndexStateError,
     StoreError,
+    UnexplainedFailure,
 )
 from services.indexer.events import BadEvent
 
@@ -59,7 +59,9 @@ def _status_kind(status: object) -> Failure:
 def classify(exc: BaseException) -> Failure:
     if isinstance(exc, IndexStateError):
         return Failure.FATAL
-    if isinstance(exc, (DeliveryFailed, BatchUnprocessable)):
+    if isinstance(exc, DeliveryFailed):
+        return Failure.FATAL if exc.permanent else Failure.SYSTEMIC
+    if isinstance(exc, UnexplainedFailure):
         return Failure.SYSTEMIC
     if isinstance(exc, BadEvent):
         return Failure.FATAL if exc.fatal else Failure.POISON
@@ -88,13 +90,14 @@ def classify(exc: BaseException) -> Failure:
         return Failure.SYSTEMIC  # e.g. Schema Registry unreachable
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return Failure.SYSTEMIC
-    return Failure.POISON  # an unknown error on one event; isolation decides (see loop.py)
+    return Failure.POISON  # unrecognised: retried first (loop.py), parked if it persists
 
 
 def unexplained(exc: BaseException) -> bool:
-    """True if classify only guessed POISON because it didn't recognise the error. Known
-    bad-event errors (BadEvent, a 4xx from a store, malformed or unknown-schema messages) are
-    poison even when every event of a batch has one, e.g. a bulk update that broke many rows."""
+    """True if classify only guessed POISON because it didn't recognise the error. Such errors
+    may come from the indexer itself (a model or code fault, e.g. GPU out of memory), so the
+    loop retries them before parking. Known bad-event errors (BadEvent, a 4xx from a store,
+    malformed or unknown-schema messages) are parked at once, however many there are."""
     recognised = (
         BadEvent,
         StoreError,
@@ -109,6 +112,6 @@ def unexplained(exc: BaseException) -> bool:
 def describe(exc: BaseException) -> str:
     """Content-free description for logs and DLT headers. BadEvent and StoreError messages
     are written without row content; for anything else only the type is safe to repeat."""
-    if isinstance(exc, (BadEvent, StoreError)):
+    if isinstance(exc, (BadEvent, StoreError, DeliveryFailed, UnexplainedFailure)):
         return f"{type(exc).__name__}: {exc}"
     return type(exc).__name__

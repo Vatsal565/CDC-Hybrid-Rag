@@ -5,6 +5,7 @@ Offsets are committed only after a batch is fully applied (implementation_plan.m
 and only for partitions this instance still owns.
 """
 
+import dataclasses
 import logging
 import signal
 
@@ -16,7 +17,7 @@ from opensearchpy import OpenSearch
 from qdrant_client import QdrantClient
 
 from common.config import settings
-from services.indexer.dlt import Hider, Parker
+from services.indexer.dlt import Hider, Parker, replayed
 from services.indexer.embedder import Embedder
 from services.indexer.events import BadEvent, ChangeEvent, from_debezium
 from services.indexer.failures import Failure, classify
@@ -60,7 +61,20 @@ class Decoder:
                 raise BadEvent(
                     f"value can't be decoded ({type(exc).__name__})", doc_id=doc_id
                 ) from None
-        return from_debezium(key, value)
+        try:
+            event = from_debezium(key, value)
+        except BadEvent:
+            raise
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            # The envelope isn't shaped as expected (e.g. a renamed key column). Keep the doc id
+            # when the key gave one, so the event can still be parked and its doc hidden.
+            doc_id = key.get("id") if isinstance(key, dict) else None
+            raise BadEvent(
+                f"event can't be interpreted ({type(exc).__name__})", doc_id=doc_id
+            ) from None
+        if event is not None and replayed(msg):
+            event = dataclasses.replace(event, replayed=True)
+        return event
 
 
 def build_processor() -> BatchProcessor:
@@ -136,6 +150,8 @@ def run() -> None:
             "bootstrap.servers": settings.kafka_bootstrap,
             "acks": "all",
             "enable.idempotence": True,
+            # A CDC record can be up to ~1 MB (Connect's max.request.size) plus DLT headers.
+            "message.max.bytes": 2 * 1024 * 1024,
         }
     )
     indexer = Indexer(

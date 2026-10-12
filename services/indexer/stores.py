@@ -148,11 +148,24 @@ class OpenSearchVersions:
         self.client, self.index = client, index
 
     def get(self, doc_ids: list[int]) -> dict[int, int]:
+        return {d: lsn for d, (lsn, _) in self.lookup(doc_ids).items()}
+
+    def lookup(self, doc_ids: list[int]) -> dict[int, tuple[int, bool]]:
+        """(lsn, hidden) per doc that has a record."""
         if not doc_ids:
             return {}
         # mget is real-time: it sees writes immediately, without waiting for a refresh.
         resp = self.client.mget(index=self.index, body={"ids": [str(d) for d in doc_ids]})
-        return {int(d["_id"]): d["_source"]["lsn"] for d in resp["docs"] if d.get("found")}
+        # mget answers 200 even when a shard is unavailable, with an `error` entry in place of
+        # the doc. Reading that as "no version" would let stale events through, so it's an
+        # outage (systemic), not a missing record.
+        if any("error" in d or "found" not in d for d in resp["docs"]):
+            raise StoreError("doc_versions mget returned per-document errors")
+        return {
+            int(d["_id"]): (d["_source"]["lsn"], d["_source"].get("hidden", False))
+            for d in resp["docs"]
+            if d["found"]
+        }
 
     def put(self, versions: dict[int, tuple]) -> None:
         """Values are (lsn, deleted) or (lsn, deleted, hidden). The LSN doubles as OpenSearch's

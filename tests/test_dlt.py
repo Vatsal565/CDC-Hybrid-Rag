@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import pytest
 
 from services.indexer.dlt import Hider, Parker
-from services.indexer.errors import StoreError
+from services.indexer.errors import DeliveryFailed, StoreError
 from services.indexer.events import BadEvent, ChangeEvent
 from services.indexer.loop import Indexer
 from services.indexer.processor import BatchProcessor, BatchResult
@@ -260,3 +260,106 @@ def test_a_batch_where_every_event_is_known_bad_is_parked_not_retried_forever():
     assert ix.totals.retries == 0
     assert len(producer.sent) == 2
     assert consumer.commits == [[TP("cdc", 0, 2)]]
+
+
+# --- review fixes (Phase 2 step 7) ---
+
+
+def test_an_unexplained_error_on_a_single_event_is_retried_before_anything_is_parked():
+    """A model or code fault (e.g. GPU out of memory) must not hide correct docs at once."""
+    consumer = FakeConsumer([Msg(0, 0)])
+    proc = PickyProcessor(bad={0}, error=lambda doc: RuntimeError("MPS out of memory"))
+    producer = FakeProducer()
+    ix = indexer(consumer, proc, producer)
+    heal = {"after_polls": 3}
+
+    def recover(_):
+        heal["after_polls"] -= 1
+        if heal["after_polls"] == 0:
+            proc.bad.clear()
+
+    consumer.on_poll = recover
+    assert ix.step() is True
+    assert producer.sent == [] and proc.applied == [0]
+
+
+def test_a_persistent_unexplained_error_is_parked_after_the_retry_budget():
+    consumer = FakeConsumer([Msg(0, 0)])
+    proc = PickyProcessor(bad={0}, error=lambda doc: RuntimeError("still broken"))
+    producer = FakeProducer()
+    ix = indexer(consumer, proc, producer)
+    assert ix.step() is True
+    assert ix.totals.retries == 5
+    [(_, _, _, headers)] = producer.sent
+    assert headers["dlt.attempts"] == b"6" and headers["dlt.error"] == b"RuntimeError"
+
+
+def test_an_event_whose_document_cant_be_identified_stops_the_indexer():
+    """It can't be hidden, so parking it would leave whatever it changed searchable."""
+
+    def no_key(m):
+        raise BadEvent("key can't be decoded (SchemaRegistryError)")
+
+    consumer = FakeConsumer([Msg(0, 0)])
+    ix = indexer(consumer, PickyProcessor(), FakeProducer(), decode=no_key)
+    with pytest.raises(BadEvent, match="can't be identified") as caught:
+        ix.step()
+    assert caught.value.fatal and consumer.commits == []
+
+
+class RejectingProducer(FakeProducer):
+    def flush(self, timeout):
+        class TooLarge:
+            def retriable(self):
+                return False
+
+            def __str__(self):
+                return "MSG_SIZE_TOO_LARGE"
+
+        for *_, cb in self.pending:
+            cb(TooLarge(), None)
+        self.pending = []
+        return 0
+
+
+def test_a_permanent_dlt_delivery_error_stops_instead_of_retrying_forever():
+    consumer = FakeConsumer([Msg(0, 0), Msg(0, 1)])
+    ix = indexer(consumer, PickyProcessor(bad={1}), RejectingProducer())
+    with pytest.raises(DeliveryFailed) as caught:
+        ix.step()
+    assert caught.value.permanent and consumer.commits == []
+
+
+def test_unknown_position_park_moves_an_existing_hidden_marker_forward():
+    """e55 parked (marker 54); e60 undecodable: replaying e55 must not un-hide the doc."""
+    env = Env()
+    env.run(change(10, "v1", op="c"))
+    env.run(bad(55))
+    assert env.versions.records[7] == (54, False, True)
+    env.run(BadEvent("value can't be decoded (SerializationError)", doc_id=7))
+    assert env.versions.records[7] == (55, False, True)
+    env.run(change(55, "the older parked update, replayed"))
+    assert env.texts() == ([], [])  # still hidden
+
+
+def test_a_replayed_undecodable_copy_does_not_hide_a_doc_updated_since():
+    env = Env()
+    env.run(change(10, "v1", op="c"))
+    env.run(BadEvent("value can't be decoded (SerializationError)", doc_id=7))
+    env.run(change(300, "edited after the bad event"))
+    replayed = [("dlt.replayed_from", b"dlt:0:0")]
+
+    def decode(m):
+        raise BadEvent("value can't be decoded (SerializationError)", doc_id=7)
+
+    consumer = FakeConsumer([Msg(0, 0, headers=replayed)])
+    Indexer(
+        consumer,
+        decode=decode,
+        processor=env.processor,
+        parker=env.parker,
+        make_tp=lambda t, p, o: TP(t, p, o),
+        clock=Clock(),
+    ).step()
+    assert env.texts() == (["edited after the bad event"],) * 2
+    assert env.producer.sent[-1][3]["dlt.hidden"] == b"false"

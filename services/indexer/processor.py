@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from services.indexer.chunking import embedding_input, split_text
+from services.indexer.errors import StoreError
 from services.indexer.events import ChangeEvent, Chunk
 
 
@@ -33,6 +34,9 @@ class ChunkStore(Protocol):
 class VersionStore(Protocol):
     def get(self, doc_ids: list[int]) -> dict[int, int]:
         """Last applied lsn per doc_id; missing docs are absent."""
+
+    def lookup(self, doc_ids: list[int]) -> dict[int, tuple[int, bool]]:
+        """(lsn, hidden) per doc_id that has a record (see dlt.Hider)."""
 
     def put(self, versions: dict[int, tuple]) -> None:
         """Record (lsn, deleted) or (lsn, deleted, hidden) per doc_id."""
@@ -95,18 +99,30 @@ class BatchProcessor:
             return result
 
         chunks = [c for e in fresh if e.op != "d" for c in to_chunks(e)]
-        if chunks:
-            vectors = self.embed([embedding_input(c.title, c.text) for c in chunks])
-            for store in self.stores:
-                store.upsert(chunks, vectors)
+        vectors = self.embed([embedding_input(c.title, c.text) for c in chunks]) if chunks else []
         older_than = {e.doc_id: e.lsn for e in fresh}
+        # Upsert then delete older chunks per store, so a store that took the new version is
+        # complete even if the next store is down: no leftover chunks, no pending delete.
         for store in self.stores:
+            if chunks:
+                store.upsert(chunks, vectors)
             store.delete_older(older_than)
-        self.versions.put({e.doc_id: (e.lsn, e.op == "d") for e in fresh})
+        try:
+            self.versions.put({e.doc_id: (e.lsn, e.op == "d") for e in fresh})
+        except StoreError as exc:
+            if 409 in exc.statuses:
+                # Another writer is ahead and our older chunks may now cover its newer ones.
+                # Hide these docs before stopping rather than leave possibly stale ACLs.
+                for store in self.stores:
+                    store.delete_docs(sorted(older_than))
+            raise
 
         now_ms = time.time() * 1000
         result.chunks = len(chunks)
         result.deleted = sum(e.op == "d" for e in fresh)
-        # Snapshot reads carry the time the row was read, not a commit time (decision #7).
-        result.max_lag_ms = max((now_ms - e.ts_ms for e in fresh if e.op != "r"), default=0.0)
+        # Snapshot reads carry the read time and DLT replays the original commit time, neither
+        # the time of this change (decision #7).
+        result.max_lag_ms = max(
+            (now_ms - e.ts_ms for e in fresh if e.op != "r" and not e.replayed), default=0.0
+        )
         return result

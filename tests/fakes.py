@@ -14,8 +14,12 @@ class TP:
 
 
 class Msg:
-    def __init__(self, partition, offset, topic="cdc", key=b"k", value=b"v"):
+    def __init__(self, partition, offset, topic="cdc", key=b"k", value=b"v", headers=None):
         self._t, self._p, self._o, self._k, self._v = topic, partition, offset, key, value
+        self._h = headers or []
+
+    def headers(self):
+        return self._h
 
     def topic(self):
         return self._t
@@ -163,6 +167,13 @@ class FakeVersions:
 
     def get(self, doc_ids):
         return {d: self.records[d][0] for d in doc_ids if d in self.records}
+
+    def lookup(self, doc_ids):
+        return {
+            d: (self.records[d][0], len(self.records[d]) > 2 and self.records[d][2])
+            for d in doc_ids
+            if d in self.records
+        }
 
     def put(self, versions):
         for d, record in versions.items():

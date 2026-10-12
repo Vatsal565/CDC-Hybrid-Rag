@@ -55,3 +55,19 @@ def test_describe_never_repeats_arbitrary_exception_text():
     secret = "Q3 pricing: Enterprise plan costs 40 USD"
     assert describe(KeyError(secret)) == "KeyError"
     assert describe(BadEvent("doc 7: blank tenant_id")) == "BadEvent: doc 7: blank tenant_id"
+
+
+def test_mget_shard_errors_are_an_outage_not_a_missing_version():
+    """A stale event must not pass the version check because a shard was unavailable."""
+    pytest.importorskip("opensearchpy")
+    from services.indexer.stores import OpenSearchVersions
+
+    class Client:
+        def mget(self, index, body):
+            return {
+                "docs": [{"_id": "7", "error": {"type": "no_shard_available_action_exception"}}]
+            }
+
+    with pytest.raises(StoreError) as caught:
+        OpenSearchVersions(Client(), "doc_versions").get([7])
+    assert classify(caught.value) is Failure.SYSTEMIC
