@@ -54,6 +54,7 @@ VERSIONS_INDEX = {
         "properties": {
             "lsn": {"type": "long"},
             "deleted": {"type": "boolean"},
+            "hidden": {"type": "boolean"},  # chunks removed because an event was parked
             "indexed_at": {"type": "date"},
         },
     },
@@ -71,19 +72,26 @@ QDRANT_PAYLOAD_INDEXES = {
 REBUILD = "stop the indexer, run `make reindex`, then `make indexer` (it replays the topic)"
 
 
-def check_mapping(os_client: OpenSearch, index: str, body: dict) -> None:
+def check_mapping(os_client: OpenSearch, index: str, body: dict) -> list[str]:
     """Fail if an existing index drifted from its definition, e.g. after being auto-created
-    with a dynamic mapping: tenant/ACL filters only match exactly on keyword fields."""
+    with a dynamic mapping: tenant/ACL filters only match exactly on keyword fields.
+    Fields added to the definition since the index was created are added in place (allowed
+    under dynamic=strict when done explicitly); returns their names."""
     actual = os_client.indices.get_mapping(index=index)[index]["mappings"]
     expected = body["mappings"]
     if actual.get("dynamic") != expected["dynamic"]:
         raise IndexStateError(f"{index}: mapping is not dynamic=strict; {REBUILD}")
+    added = []
     for field, spec in expected["properties"].items():
         found = actual.get("properties", {}).get(field, {}).get("type")
-        if found != spec["type"]:
+        if found is None:
+            os_client.indices.put_mapping(index=index, body={"properties": {field: spec}})
+            added.append(field)
+        elif found != spec["type"]:
             raise IndexStateError(
                 f"{index}.{field} is {found!r}, expected {spec['type']!r}; {REBUILD}"
             )
+    return added
 
 
 def ensure_indexes(
@@ -113,7 +121,9 @@ def ensure_indexes(
     created = []
     for name, body in ((chunks_index, CHUNKS_INDEX), (versions_index, VERSIONS_INDEX)):
         if os_client.indices.exists(index=name):
-            check_mapping(os_client, name, body)
+            created += [
+                f"opensearch/{name} field {f}" for f in check_mapping(os_client, name, body)
+            ]
         else:
             os_client.indices.create(index=name, body=body)
             created.append(f"opensearch/{name}")

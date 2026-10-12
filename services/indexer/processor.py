@@ -26,13 +26,16 @@ class ChunkStore(Protocol):
     def delete_older(self, docs: dict[int, int]) -> None:
         """Delete chunks of each doc_id whose lsn is below the given lsn."""
 
+    def delete_docs(self, doc_ids: list[int]) -> None:
+        """Delete every chunk of these docs (hiding them, see dlt.Hider)."""
+
 
 class VersionStore(Protocol):
     def get(self, doc_ids: list[int]) -> dict[int, int]:
         """Last applied lsn per doc_id; missing docs are absent."""
 
-    def put(self, versions: dict[int, tuple[int, bool]]) -> None:
-        """Record (lsn, deleted) per doc_id."""
+    def put(self, versions: dict[int, tuple]) -> None:
+        """Record (lsn, deleted) or (lsn, deleted, hidden) per doc_id."""
 
 
 @dataclass

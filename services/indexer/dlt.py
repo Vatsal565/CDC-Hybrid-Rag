@@ -41,6 +41,47 @@ def headers(p: Parked, hidden: bool, now: datetime | None = None) -> list[tuple[
     return [(k, str(v).encode()) for k, v in values.items() if v is not None]
 
 
+class Hider:
+    """Hide rather than stale (implementation_plan.md Phase 2): before an event is parked,
+    remove its document's chunks from every store, so a change we couldn't apply (say, a
+    revoked principal) never leaves an outdated, possibly wider-access copy searchable.
+
+    Only events newer than the doc's recorded version hide it; an older one changes nothing
+    the index still shows. With the event's LSN known, the version record is moved to LSN - 1
+    and marked hidden: stragglers older than the parked event are then skipped and can't
+    un-hide the doc, while replaying the parked event (or any newer change) applies normally.
+    """
+
+    def __init__(self, stores: list, versions):
+        self.stores, self.versions = stores, versions
+
+    def hide(self, entries: list[Parked]) -> set[int]:
+        newest: dict[int, int | None] = {}
+        for p in entries:
+            if p.doc_id is None:
+                continue  # nothing to hide without knowing the doc
+            if p.lsn is None or newest.get(p.doc_id, 0) is None:
+                newest[p.doc_id] = None  # unknown position: hide to be safe
+            else:
+                newest[p.doc_id] = max(p.lsn, newest.get(p.doc_id) or 0)
+        if not newest:
+            return set()
+        stored = self.versions.get(list(newest))
+        hidden = {d for d, lsn in newest.items() if lsn is None or lsn > stored.get(d, -1)}
+        if not hidden:
+            return set()
+        for store in self.stores:
+            store.delete_docs(sorted(hidden))
+        markers = {
+            d: (newest[d] - 1, False, True)
+            for d in hidden
+            if newest[d] is not None and newest[d] - 1 > stored.get(d, -1)
+        }
+        if markers:
+            self.versions.put(markers)
+        return hidden
+
+
 class Parker:
     def __init__(self, producer, topic: str, hider=None):
         """hider (step 3) removes a parked doc's chunks before parking; None parks only."""

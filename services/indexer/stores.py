@@ -81,19 +81,27 @@ class OpenSearchChunks:
                 {"bool": {"filter": [{"term": {"doc_id": d}}, {"range": {"lsn": {"lt": lsn}}}]}}
                 for d, lsn in part
             ]
-            resp = self.client.delete_by_query(
-                index=self.index,
-                body={"query": {"bool": {"should": should, "minimum_should_match": 1}}},
-                conflicts="proceed",
-                refresh=True,  # removed chunks stop matching searches right away
+            self._delete({"bool": {"should": should, "minimum_should_match": 1}})
+
+    def delete_docs(self, doc_ids: list[int]) -> None:
+        self.client.indices.refresh(index=self.index)
+        for part in batched(doc_ids, DELETE_BATCH):
+            self._delete({"terms": {"doc_id": list(part)}})
+
+    def _delete(self, query: dict) -> None:
+        resp = self.client.delete_by_query(
+            index=self.index,
+            body={"query": query},
+            conflicts="proceed",
+            refresh=True,  # removed chunks stop matching searches right away
+        )
+        # With conflicts=proceed, a conflict or timeout leaves chunks behind without an
+        # exception; the version would then be recorded and the leftovers never retried.
+        if resp.get("failures") or resp.get("version_conflicts") or resp.get("timed_out"):
+            raise StoreError(
+                f"OpenSearch delete_by_query incomplete: failures={len(resp.get('failures', []))} "
+                f"version_conflicts={resp.get('version_conflicts')} timed_out={resp.get('timed_out')}"
             )
-            # With conflicts=proceed, a conflict or timeout leaves chunks behind without an
-            # exception; the version would then be recorded and the leftovers never retried.
-            if resp.get("failures") or resp.get("version_conflicts") or resp.get("timed_out"):
-                raise StoreError(
-                    f"OpenSearch delete_by_query incomplete: failures={len(resp.get('failures', []))} "
-                    f"version_conflicts={resp.get('version_conflicts')} timed_out={resp.get('timed_out')}"
-                )
 
 
 class QdrantChunks:
@@ -125,6 +133,15 @@ class QdrantChunks:
                 wait=True,
             )
 
+    def delete_docs(self, doc_ids: list[int]) -> None:
+        for part in batched(doc_ids, DELETE_BATCH):
+            match = models.FieldCondition(key="doc_id", match=models.MatchAny(any=list(part)))
+            self.client.delete(
+                self.collection,
+                points_selector=models.FilterSelector(filter=models.Filter(must=[match])),
+                wait=True,
+            )
+
 
 class OpenSearchVersions:
     def __init__(self, client: OpenSearch, index: str = settings.versions_index):
@@ -137,18 +154,24 @@ class OpenSearchVersions:
         resp = self.client.mget(index=self.index, body={"ids": [str(d) for d in doc_ids]})
         return {int(d["_id"]): d["_source"]["lsn"] for d in resp["docs"] if d.get("found")}
 
-    def put(self, versions: dict[int, tuple[int, bool]]) -> None:
-        """The LSN doubles as OpenSearch's external version, so a record can only move forward:
-        a write that isn't newer fails with a 409 (a second writer), instead of rolling back."""
+    def put(self, versions: dict[int, tuple]) -> None:
+        """Values are (lsn, deleted) or (lsn, deleted, hidden). The LSN doubles as OpenSearch's
+        external version, so a record can only move forward: a write that isn't newer fails
+        with a 409 (a second writer), instead of rolling back."""
         now = datetime.now(UTC).isoformat()
         actions = (
             {
                 "_index": self.index,
                 "_id": str(doc_id),
-                "_version": lsn,
+                "_version": record[0],
                 "_version_type": "external",
-                "_source": {"lsn": lsn, "deleted": deleted, "indexed_at": now},
+                "_source": {
+                    "lsn": record[0],
+                    "deleted": record[1],
+                    "hidden": record[2] if len(record) > 2 else False,
+                    "indexed_at": now,
+                },
             }
-            for doc_id, (lsn, deleted) in versions.items()
+            for doc_id, record in versions.items()
         )
         bulk(self.client, actions, "doc_versions put (409 = a newer version exists)")

@@ -2,11 +2,19 @@ from dataclasses import dataclass
 
 import pytest
 
-from services.indexer.dlt import Parker
-from services.indexer.events import BadEvent
+from services.indexer.dlt import Hider, Parker
+from services.indexer.events import BadEvent, ChangeEvent
 from services.indexer.loop import Indexer
-from services.indexer.processor import BatchResult
-from tests.fakes import TP, Clock, FakeConsumer, FakeProducer, Msg
+from services.indexer.processor import BatchProcessor, BatchResult
+from tests.fakes import (
+    TP,
+    Clock,
+    FakeChunks,
+    FakeConsumer,
+    FakeProducer,
+    FakeVersions,
+    Msg,
+)
 
 
 @dataclass(frozen=True)
@@ -123,3 +131,118 @@ def test_without_a_parker_a_bad_event_still_stops_the_indexer():
     with pytest.raises(BadEvent):
         ix.step()
     assert consumer.commits == []
+
+
+# --- hide rather than stale (dlt.Hider) with the real processor and in-memory stores ---
+
+
+def row(body):
+    return {
+        "tenant_id": "sales",
+        "title": "Pricing",
+        "body": body,
+        "acl_principals": ["group:Sales"],
+        "source_type": "document",
+        "source_id": "Demo/pricing",
+        "updated_at": "2026-10-12T00:00:00Z",
+    }
+
+
+def change(lsn, body, doc_id=7, op="u"):
+    return ChangeEvent(doc_id=doc_id, op=op, lsn=lsn, ts_ms=0, row=row(body))
+
+
+class Env:
+    """Real BatchProcessor + Hider + Parker over in-memory stores. `script` maps a message
+    offset to what decoding it yields: a ChangeEvent, or an exception to raise."""
+
+    def __init__(self, dlt_failures=0):
+        self.os, self.qd, self.versions = FakeChunks("os"), FakeChunks("qdrant"), FakeVersions()
+        self.processor = BatchProcessor(
+            [self.os, self.qd], self.versions, embed=lambda t: [[0.0]] * len(t)
+        )
+        self.producer = FakeProducer(failures=dlt_failures)
+        self.parker = Parker(
+            self.producer, "cdc.dlt", hider=Hider([self.os, self.qd], self.versions)
+        )
+
+    def run(self, *script):
+        def decode(m):
+            item = script[m.offset()]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        consumer = FakeConsumer([Msg(0, i) for i in range(len(script))])
+        ix = Indexer(
+            consumer,
+            decode=decode,
+            processor=self.processor,
+            parker=self.parker,
+            make_tp=lambda t, p, o: TP(t, p, o),
+            clock=Clock(),
+        )
+        assert ix.step() is True
+        return ix
+
+    def texts(self):
+        return [c.text for c in self.os.doc(7)], [c.text for c in self.qd.doc(7)]
+
+
+def bad(lsn, doc_id=7):
+    return BadEvent(f"doc {doc_id}: blank tenant_id", doc_id, lsn)
+
+
+def test_a_parked_change_hides_the_doc_in_both_stores():
+    env = Env()
+    env.run(change(100, "Enterprise plan: group:Sales and group:Partners", op="c"))
+    env.run(bad(200))  # e.g. the update that removed group:Partners can't be applied
+    assert env.texts() == ([], [])
+    assert env.versions.records[7] == (199, False, True)  # marker just below the parked LSN
+    assert env.producer.sent[0][3]["dlt.hidden"] == b"true"
+
+
+def test_an_older_parked_event_hides_nothing():
+    env = Env()
+    env.run(change(300, "current", op="c"))
+    env.run(bad(200))
+    assert env.texts() == (["current"], ["current"])
+    assert env.versions.records[7] == (300, False)
+    assert env.producer.sent[0][3]["dlt.hidden"] == b"false"
+
+
+def test_a_hidden_doc_ignores_stragglers_but_takes_the_replay_and_newer_changes():
+    env = Env()
+    env.run(change(100, "v1", op="c"))
+    env.run(bad(200))
+    env.run(change(150, "straggler older than the parked event"))
+    assert env.texts() == ([], [])  # still hidden
+    env.run(change(200, "the parked change, replayed after the fix"))
+    assert env.texts() == (["the parked change, replayed after the fix"],) * 2
+    env.run(change(250, "newer"))
+    assert env.texts() == (["newer"], ["newer"])
+
+
+def test_unknown_position_still_hides_but_leaves_the_version_alone():
+    env = Env()
+    env.run(change(100, "v1", op="c"))
+    env.run(BadEvent("value can't be decoded (SerializationError)", doc_id=7))
+    assert env.texts() == ([], [])
+    assert env.versions.records[7] == (100, False)
+
+
+def test_a_newer_good_event_in_the_same_batch_wins_over_the_parked_one():
+    env = Env()
+    env.run(change(100, "v1", op="c"))
+    env.run(bad(200), change(300, "v3"))
+    assert env.texts() == (["v3"], ["v3"])
+    assert env.producer.sent[0][3]["dlt.hidden"] == b"false"
+
+
+def test_retrying_after_an_unacknowledged_dlt_write_does_not_trip_the_version_guard():
+    env = Env(dlt_failures=1)
+    env.run(change(100, "v1", op="c"))
+    ix = env.run(bad(200))  # hide + marker, DLT write fails, retried: no 409 on the marker
+    assert ix.totals.retries == 1
+    assert env.versions.records[7] == (199, False, True)
+    assert len(env.producer.sent) == 1

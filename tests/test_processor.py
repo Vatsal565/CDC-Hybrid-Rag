@@ -2,44 +2,7 @@ import pytest
 
 from services.indexer.events import UNAVAILABLE, BadEvent, ChangeEvent, from_debezium
 from services.indexer.processor import BatchProcessor
-
-
-class FakeChunks:
-    def __init__(self, name, log, fail_on_upsert=False):
-        self.name, self.log, self.fail_on_upsert = name, log, fail_on_upsert
-        self.chunks = {}
-
-    def upsert(self, chunks, vectors):
-        assert len(chunks) == len(vectors)
-        if self.fail_on_upsert:
-            raise ConnectionError(f"{self.name} down")
-        self.log.append(f"{self.name}.upsert")
-        self.chunks.update({c.chunk_id: c for c in chunks})
-
-    def delete_older(self, docs):
-        self.log.append(f"{self.name}.delete_older")
-        self.chunks = {
-            k: c
-            for k, c in self.chunks.items()
-            if not (c.doc_id in docs and c.lsn < docs[c.doc_id])
-        }
-
-    def doc(self, doc_id):
-        return sorted(
-            (c for c in self.chunks.values() if c.doc_id == doc_id), key=lambda c: c.chunk_no
-        )
-
-
-class FakeVersions:
-    def __init__(self, log):
-        self.log, self.records = log, {}
-
-    def get(self, doc_ids):
-        return {d: self.records[d][0] for d in doc_ids if d in self.records}
-
-    def put(self, versions):
-        self.log.append("versions.put")
-        self.records.update(versions)
+from tests.fakes import FakeChunks, FakeVersions
 
 
 def row(body, title="T", acl=("group:Demo",), tenant="sales"):

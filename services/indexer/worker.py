@@ -16,7 +16,7 @@ from opensearchpy import OpenSearch
 from qdrant_client import QdrantClient
 
 from common.config import settings
-from services.indexer.dlt import Parker
+from services.indexer.dlt import Hider, Parker
 from services.indexer.embedder import Embedder
 from services.indexer.events import BadEvent, ChangeEvent, from_debezium
 from services.indexer.failures import Failure, classify
@@ -135,7 +135,11 @@ def run() -> None:
         consumer,
         Decoder(settings.schema_registry_url),
         processor,
-        parker=Parker(dlt_producer, settings.dlt_topic),
+        parker=Parker(
+            dlt_producer,
+            settings.dlt_topic,
+            hider=Hider(processor.stores, processor.versions),
+        ),
         stopping=lambda: stopping,
         check=assignment.check,
     )

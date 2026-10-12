@@ -209,3 +209,40 @@ def test_detects_an_index_recreated_with_a_dynamic_mapping(clients):
             ensure_indexes(os_client, qdrant, DIMS, **names)
     finally:
         cleanup(os_client, qdrant, names)
+
+
+def test_delete_docs_hides_a_doc_in_both_stores(stores):
+    proc, os_client, qdrant, names = stores
+    proc.process([event(100, "c", LONG), event(100, "c", "keep me", doc_id=8)])
+    for store in proc.stores:
+        store.delete_docs([7])
+    assert os_chunks_of(os_client, names["chunks_index"], 7) == []
+    assert qd_chunks_of(qdrant, names["collection"], 7) == []
+    assert len(os_chunks_of(os_client, names["chunks_index"], 8)) == 1
+
+
+def test_hidden_marker_and_in_place_mapping_upgrade(clients):
+    os_client, qdrant = clients
+    names = temp_names()
+    try:
+        old = {  # doc_versions as created before the `hidden` field existed
+            "mappings": {
+                "dynamic": "strict",
+                "properties": {
+                    "lsn": {"type": "long"},
+                    "deleted": {"type": "boolean"},
+                    "indexed_at": {"type": "date"},
+                },
+            }
+        }
+        ensure_indexes(os_client, qdrant, DIMS, **names)
+        os_client.indices.delete(index=names["versions_index"])
+        os_client.indices.create(index=names["versions_index"], body=old)
+        created = ensure_indexes(os_client, qdrant, DIMS, **names)
+        assert f"opensearch/{names['versions_index']} field hidden" in created
+        versions = OpenSearchVersions(os_client, names["versions_index"])
+        versions.put({7: (199, False, True)})
+        doc = os_client.get(index=names["versions_index"], id="7")
+        assert doc["_source"]["hidden"] is True and doc["_version"] == 199
+    finally:
+        cleanup(os_client, qdrant, names)
