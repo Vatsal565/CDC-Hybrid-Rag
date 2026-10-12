@@ -27,6 +27,9 @@ Run from the repo root.
 | `make smoke` or `/smoke` | End-to-end check: insert/update/delete a row; verify Kafka events and, if the indexer runs, both indexes plus skipped stale replays, with latencies (`scripts/smoke.py`) |
 | `python scripts/replay_check.py --mode over\|rebuild` | Phase 1 replay check: `over` needs the indexer stopped; `rebuild` compares a full re-index in throwaway indexes |
 | `python scripts/bench_embed.py` | Embedding throughput and single-chunk latency on this machine |
+| `make dlt-list` | Show events parked in the dead-letter topic: offset, status (pending/replayed), doc, LSN, hidden, error |
+| `make dlt-replay` | Re-send pending parked events to the CDC topic on their original partitions (`ARGS='--doc-id 7'`, `ARGS=--dry-run`). Writes to Kafka: ask first. Fix the cause before replaying |
+| `make reliability` | Phase 2 check (29 checks, ~65s) on throwaway topics/indexes. **Briefly stops the Qdrant and OpenSearch containers** (the live indexer pauses and resumes); the schema-change step needs the indexer running and alters `documents` (ADD then DROP a column). Ask first |
 | `make reset` | **Destructive:** wipes all volumes. Ask before running. |
 
 Compose commands outside make: `docker compose -f docker/docker-compose.yml --env-file .env <cmd>`.
@@ -50,8 +53,9 @@ All ports bind to `127.0.0.1` only: none of these services has authentication en
 - `docker/`: compose, Kafka Connect image, connector config, Prometheus/Grafana provisioning
 - `db/schema.sql`: source table `documents`; runs automatically on a fresh `pgdata` volume, and `make migrate` re-applies it. Keep every statement idempotent (`IF NOT EXISTS`).
 - `data/herb/`: downloaded HERB dataset (gitignored, CC BY-NC 4.0). Rows have `source_type` and `source_id = <Product>/<artifact id>`, matching HERB question citations.
-- `services/indexer`: `worker.py` (Kafka loop, offset commits) -> `processor.py` (version-guarded batch logic, plan decisions #2-#4) -> `stores.py` (OpenSearch/Qdrant/doc_versions). `events.py` parses Debezium envelopes, `chunking.py` splits bodies (200 words, 40 overlap), `embedder.py` wraps bge-small on MPS, `indexes.py` defines mappings.
-- `services/dlt_replayer`, `services/query_api`: Phase 2 and Phase 3
+- `services/indexer`: `worker.py` (wiring: clients, decoder, signals) -> `loop.py` (consume/apply/commit; pause-and-retry on outages; isolate and park bad events) -> `processor.py` (version-guarded batch logic, plan decisions #2-#4) -> `stores.py` (OpenSearch/Qdrant/doc_versions). `failures.py` classifies errors (systemic/poison/fatal), `dlt.py` parks events (`Parker`) and hides their docs (`Hider`), `errors.py` holds exception types, `events.py` parses Debezium envelopes, `chunking.py` splits bodies (200 words, 40 overlap), `embedder.py` wraps bge-small on MPS, `indexes.py` defines and checks mappings.
+- `services/dlt_replayer`: lists and replays parked events (never writes to the stores)
+- `services/query_api`: Phase 3
 - `common/`: shared config (`common/config.py`, env vars with defaults)
 - `eval/`: recall, freshness, leakage evaluation
 - `scripts/`: connector registration, HERB loader (`load_herb.py`), smoke test, replay check, embedding benchmark
@@ -64,7 +68,10 @@ From `docs/implementation_plan.md` section 3:
 - **Single writer (#2):** only the indexer writes to OpenSearch and Qdrant. `dlt_replayer` republishes to the main topic.
 - **Updates and deletes (#3):** upsert new chunks, then delete `doc_id = X AND lsn < incoming`. Act on `op=d`; ignore the null-value tombstone after it (valid only while the topic keeps full history, not under compaction).
 - **Commits (#4):** manual offset commits, only after both stores and the version record succeed, or after the event is safely in the DLT. Commit explicit per-partition offsets, and never apply messages from partitions revoked mid-batch (`services/indexer/offsets.py`). `doc_versions` writes use the LSN as OpenSearch's external version; chunk writes stay unversioned.
-- **Fail closed:** TRUNCATE, unknown ops, a missing LSN, a blank tenant, NULL/blank ACL entries and Debezium's TOAST placeholder raise `BadEvent` and stop the indexer (DLT in Phase 2). Store errors are `StoreError` with ids and error types only, never row content.
+- **Failure handling (Phase 2):** `failures.classify` decides. *Systemic* (a store, Kafka or Schema Registry unavailable): pause and retry the batch, commit nothing, park nothing. *Poison* (bad row, malformed message, a store's 4xx for one doc): park in `cdc.public.documents.dlt` and apply the rest; errors the classifier doesn't recognise are retried 5 times first (`failures.unexplained`). *Fatal* (TRUNCATE, an event whose document can't be identified, a 409 from another writer, broken indexes, a rebuilt or rewound Postgres, a permanent DLT write error): stop. Parked records keep the original bytes; headers and logs are content-free (`failures.describe`); offsets commit only after the DLT write is acknowledged.
+- **Hide rather than stale:** a parked event newer than the doc's recorded version deletes the doc's chunks from both stores and moves its version to `lsn - 1` (`hidden: true`), so only a replay of that event or a newer change brings it back. Unknown-LSN parks move an existing hidden marker forward; unknown-LSN *replayed* copies change nothing. Recover with `make dlt-list` then `make dlt-replay` after fixing the cause.
+- **Stores are written one at a time:** upsert then delete-older per store, then the version record. A long partial outage can leave the readable store stale; that is handled at query time (Phase 3 health gate), not by hiding on the write path.
+- **Fail closed:** blank tenant, NULL/blank ACL entries, a missing LSN and Debezium's TOAST placeholder are `BadEvent` (parked); TRUNCATE and unknown ops are fatal. Store errors are `StoreError` with ids, statuses and error types only, never row content.
 - **Security (#5):** tenant and principals come only from the auth context, never the request body. The same filter applies inside both searches; never post-filter. Empty ACL means visible to nobody.
 
 ## Subagents (`.claude/agents/`)
@@ -89,7 +96,8 @@ From `docs/implementation_plan.md` section 3:
 - The shell is zsh: quote URLs containing `?`, and don't store commands in variables (no word splitting).
 - `make up` gives Kafka Connect 180s to answer, then fails; check `docker compose ... ps -a`.
 - Kafka keeps its data in the `kafkadata` volume, so topics and Connect offsets survive `make down`; only `make reset` wipes them.
-- The indexer refuses to start if `doc_versions` exists but a chunk store is missing, if a mapping drifted, or if its committed offset fell below Kafka's retention. Each error says to `make reindex`.
+- The indexer refuses to start if `doc_versions` exists but a chunk store is missing (or is missing while the stores hold data), if a mapping drifted, if its committed offset fell below Kafka's retention, or if the DLT topic would expire or reject records. Those errors say to `make reindex`. If Postgres was rebuilt (`system_identifier` changed) or restored to an earlier point (WAL behind the recorded LSNs), it says `make reset` instead: the CDC topic still holds the old database's events. Fields added to a mapping are added in place on startup.
+- `paused: ... retrying in Ns` in the indexer log means a store is unreachable; it resumes by itself. `parked ... (doc N, ..., hidden)` means doc N is unsearchable until its event is replayed or a newer change arrives.
 - `db/schema.sql` has CHECK constraints: a blank `tenant_id` or a NULL/blank ACL principal is rejected by Postgres itself.
 - A `TRUNCATE documents` reaches the indexer (`skipped.operations=none`) and stops it; rebuild with `make reindex`.
 - Broker auto-create is on: consuming a topic that doesn't exist yet creates it with 1 partition.

@@ -58,6 +58,8 @@ Each line below is the rest of a compose command; prefix it as above.
 - Qdrant: `curl -s http://localhost:6333/collections`
 - Prometheus targets: `curl -s http://localhost:9090/api/v1/targets`
 - Host port in use: `nc -z -G 1 127.0.0.1 <port>`. lsof can't see processes owned by other users.
+- Parked events: `.venv/bin/python -m services.dlt_replayer list` (read-only; shows doc, LSN, hidden, error, pending/replayed). Replaying is `make dlt-replay`: recommend it, don't run it.
+- Indexer log: look for `paused:` (a store unreachable; it retries by itself), `parked ... hidden` (a doc made unsearchable until replay) and `resumed after N retries`.
 
 ## Known failure modes
 
@@ -77,3 +79,6 @@ Each line below is the rest of a compose command; prefix it as above.
 1. A status table: component, state, and the evidence for it.
 2. The root cause, with the command output that proves it. Mark anything inferred rather than verified.
 3. The recommended fix, with the exact commands. Flag any step that is destructive or touches things outside this project.
+11. **Indexer `paused:` and not progressing.** A store, Kafka or Schema Registry is unreachable, so it retries the same batch every ≤5s and commits nothing; lag grows but nothing is lost or parked. Find which store from the error type in the log (`ResponseHandlingException` = Qdrant, `ConnectionError`/`TransportError` = OpenSearch, `ConnectError` from httpx2 = Schema Registry) and get it healthy.
+12. **Documents missing from search.** Check `services.dlt_replayer list` for parked events with `hidden=true`: those docs were hidden on purpose because an event couldn't be applied. Fix the cause (bad row data, a store rejecting the doc), then recommend `make dlt-replay`.
+13. **Indexer refuses: "database was rebuilt".** `doc_versions` is bound to another Postgres `system_identifier` (the `pgdata` volume was recreated). The indexes must be rebuilt with `make reindex` (destructive: recommend, don't run).
