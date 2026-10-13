@@ -26,6 +26,13 @@ class Settings:
     auth_secret: str = os.getenv("AUTH_SECRET", "")
     auth_audience: str = os.getenv("AUTH_AUDIENCE", "cdc-hybrid-rag")
     auth_issuer: str = os.getenv("AUTH_ISSUER", "cdc-hybrid-rag-dev")
+    # Retrieval (plan decision #6): top N from each retriever, fused with RRF.
+    retrieve_top_n: int = int(os.getenv("RETRIEVE_TOP_N", "50"))
+    rrf_k: int = int(os.getenv("RRF_K", "60"))
+    # bge-small embeds queries with this instruction; passages are embedded without it.
+    query_instruction: str = os.getenv(
+        "QUERY_INSTRUCTION", "Represent this sentence for searching relevant passages: "
+    )
 
 
 settings = Settings()
