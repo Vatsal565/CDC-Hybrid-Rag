@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer canary dlt-list dlt-replay reliability topics logs lint test smoke
+.PHONY: up down reset register migrate seed indexes reindex indexer canary api dlt-list dlt-replay reliability topics logs lint test smoke
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -30,6 +30,8 @@ indexer:   ## run the indexer: Kafka CDC events -> OpenSearch + Qdrant (Ctrl-C t
 	python -m services.indexer
 canary:    ## update the canary row every 10s; the query API serves only while it is fresh
 	python -m services.canary
+api:       ## query API on 127.0.0.1:8000 with dev tokens (scripts/mint_token.py); needs indexer + canary
+	AUTH_DEV_MODE=1 python -m services.query_api
 dlt-list:  ## show events parked in the dead-letter topic
 	python -m services.dlt_replayer list
 dlt-replay: ## re-send pending parked events to the CDC topic (ARGS='--doc-id 7 --dry-run')
