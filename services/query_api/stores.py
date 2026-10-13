@@ -44,7 +44,7 @@ def snippet(text: str) -> str:
     return cut + " …"
 
 
-def to_hit(fields: dict, passage: str | None = None) -> Hit:
+def to_hit(fields: dict, passage: str | None = None, score: float = 0.0) -> Hit:
     return Hit(
         chunk_id=f"{fields['doc_id']}:{fields['chunk_no']}",
         doc_id=int(fields["doc_id"]),
@@ -54,6 +54,7 @@ def to_hit(fields: dict, passage: str | None = None) -> Hit:
         source_type=fields.get("source_type"),
         source_id=fields.get("source_id"),
         updated_at=fields["updated_at"],
+        score=score,
     )
 
 
@@ -99,7 +100,7 @@ class KeywordIndex:
         if resp.get("timed_out") or resp["_shards"].get("failed"):
             raise StoreUnavailable("opensearch: partial results")
         return [
-            to_hit(h["_source"], (h.get("highlight", {}).get("text") or [None])[0])
+            to_hit(h["_source"], (h.get("highlight", {}).get("text") or [None])[0], h["_score"])
             for h in resp["hits"]["hits"]
         ]
 
@@ -149,7 +150,7 @@ class VectorIndex:
             )
         except (ApiException, httpx.HTTPError) as exc:
             raise StoreUnavailable(f"qdrant: {type(exc).__name__}") from None
-        return [to_hit(p.payload) for p in resp.points]
+        return [to_hit(p.payload, score=p.score) for p in resp.points]
 
     def check_fields(self) -> None:
         try:

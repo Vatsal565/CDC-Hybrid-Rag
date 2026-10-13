@@ -112,6 +112,7 @@ def test_hits_never_carry_acl_or_tenant(indexes):
             "source_type",
             "source_id",
             "updated_at",
+            "score",  # internal: SearchResult (the response) has no score field
         }
 
 

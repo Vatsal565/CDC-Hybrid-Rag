@@ -162,6 +162,7 @@ def build() -> FastAPI:
         QueryEmbedder(embedder.embed, settings.query_instruction),
         settings.retrieve_top_n,
         settings.rrf_k,
+        settings.bm25_min_ratio,
     )
     gate = Gate({"opensearch": keyword, "qdrant": vector}, recheck.now, settings.revocation_sla_s)
     verify = partial(

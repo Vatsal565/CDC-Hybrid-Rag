@@ -5,6 +5,12 @@ retriever's store fails, the whole search fails (`StoreUnavailable`, a 503): a s
 still answers may hold pre-change state during a write-path outage, so there is no fallback
 to the other one, in any mode. Store clients live in stores.py; this module stays free of
 them so it can be tested with fakes.
+
+Hybrid drops BM25 hits scoring under `bm25_min_ratio` of the best BM25 hit before fusing.
+An id query such as CUST-0054 has one strong match and then dozens of weak ones sharing a
+sub-token ("cust"); RRF rewards chunks found by both retrievers, so weak matches that the
+vector list also happens to contain outranked the exact match. Measured on HERB questions,
+the cut leaves natural-language results unchanged. `mode=bm25` returns the uncut list.
 """
 
 import threading
@@ -32,6 +38,7 @@ class Hit:
     source_type: str | None
     source_id: str | None
     updated_at: str
+    score: float = 0.0  # the store's own score: internal (fusion cut), never returned
 
 
 @dataclass
@@ -85,10 +92,11 @@ class Retriever:
         embed_query: Callable[[str], list[float]],
         top_n: int,
         rrf_k: int,
+        bm25_min_ratio: float = 0.0,
         pool: ThreadPoolExecutor | None = None,
     ):
         self.keyword, self.vector, self.embed_query = keyword, vector, embed_query
-        self.top_n, self.rrf_k = top_n, rrf_k
+        self.top_n, self.rrf_k, self.bm25_min_ratio = top_n, rrf_k, bm25_min_ratio
         self.pool = pool or ThreadPoolExecutor(max_workers=8, thread_name_prefix="retrieve")
 
     def search(self, query: str, flt: SearchFilter, mode: str) -> list[Candidate]:
@@ -99,7 +107,11 @@ class Retriever:
             jobs["bm25"] = self.pool.submit(self.keyword.search, query, flt, self.top_n)
         if mode in ("hybrid", "vector"):
             jobs["vector"] = self.pool.submit(self._vector, query, flt)
-        return rrf({name: job.result() for name, job in jobs.items()}, self.rrf_k)
+        results = {name: job.result() for name, job in jobs.items()}
+        if mode == "hybrid" and results["bm25"]:
+            floor = self.bm25_min_ratio * results["bm25"][0].score
+            results["bm25"] = [h for h in results["bm25"] if h.score >= floor]
+        return rrf(results, self.rrf_k)
 
     def _vector(self, query: str, flt: SearchFilter) -> list[Hit]:
         return self.vector.search(self.embed_query(query), flt, self.top_n)

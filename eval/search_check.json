@@ -1,0 +1,25 @@
+{
+  "_about": "Phase 3 done-when check (scripts/search_check.py). Written before the first run; keep failures in the set rather than swapping queries. exact_id: relevant = every doc the caller can see whose body contains the query. paraphrase: relevant = the target doc; queries avoid the target's distinctive words.",
+  "exact_id": [
+    {"query": "CUST-0054"},
+    {"query": "CUST-0119"},
+    {"query": "eid_2470307f"},
+    {"query": "eid_71a4de1d"},
+    {"query": "eid_efc9418c"},
+    {"query": "https://github.com/elastic/elasticsearch/pull/3860"}
+  ],
+  "paraphrase": [
+    {"query": "screen where people can rate whether the AI guesses were right so we can retrain it",
+     "target": "SentimentForce/github_com_tensorflow_tensorflow_pull_2133"},
+    {"query": "keep popular lookups in memory so repeated requests come back faster",
+     "target": "VizForce/github_com_elastic_elasticsearch_pull_3860"},
+    {"query": "storage engine merges its on-disk files differently depending on how busy the system is",
+     "target": "ContextForce/github_com_apache_cassandra_pull_2722"},
+    {"query": "scramble everything saved on drives so stolen hardware reveals nothing",
+     "target": "FlowForce/github_com_apache_kafka_pull_3325"},
+    {"query": "make the box where you type lookups friendlier with nicer icons and colours",
+     "target": "SearchForce/github_com_mozilla_firefox_pull_3983"},
+    {"query": "alerts were being held back too aggressively because of a wrong rate-limit setup",
+     "target": "WorkFlowGenie/github_com_salesforce_WorkFlowGenie_pull_37"}
+  ]
+}

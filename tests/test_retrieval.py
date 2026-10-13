@@ -13,9 +13,9 @@ from services.query_api.retrieval import (
 FLT = build(Caller("eid_1", "slack", ("ActionGenie",)))
 
 
-def hit(chunk_id: str, snippet: str = "") -> Hit:
+def hit(chunk_id: str, snippet: str = "", score: float = 0.0) -> Hit:
     doc = int(chunk_id.split(":")[0])
-    return Hit(chunk_id, doc, f"title {doc}", "text", snippet, "pr", f"P/{doc}", "2024-01-01")
+    return Hit(chunk_id, doc, f"t{doc}", "text", snippet, "pr", f"P/{doc}", "2024-01-01", score)
 
 
 class FakeStore:
@@ -105,3 +105,17 @@ def test_query_embedder_prepends_the_instruction():
     embed = QueryEmbedder(lambda texts: seen.extend(texts) or [[1.0]], "Represent: ")
     assert embed("alerts") == [1.0]
     assert seen == ["Represent: alerts"]
+
+
+def test_hybrid_ignores_weak_bm25_hits_but_bm25_mode_keeps_them():
+    # An id query: one strong keyword match, then weak ones sharing a sub-token, some of which
+    # the vector list also contains. Uncut, RRF would rank 2:0 and 3:0 above the exact match.
+    kw = FakeStore([hit("1:0", score=20.0), hit("2:0", score=6.0), hit("3:0", score=5.0)])
+    vec = FakeStore([hit("2:0"), hit("3:0"), hit("4:0")])
+    r = Retriever(kw, vec, lambda q: [0.0], top_n=50, rrf_k=60, bm25_min_ratio=0.5)
+    hybrid = r.search("CUST-0054", FLT, "hybrid")
+    assert hybrid[0].hit.chunk_id == "1:0"
+    assert hybrid[1].ranks == {"vector": 1}
+    assert [c.hit.chunk_id for c in r.search("CUST-0054", FLT, "bm25")] == ["1:0", "2:0", "3:0"]
+    uncut = Retriever(kw, vec, lambda q: [0.0], top_n=50, rrf_k=60)
+    assert uncut.search("CUST-0054", FLT, "hybrid")[0].hit.chunk_id == "2:0"
