@@ -23,9 +23,14 @@ Run from the repo root.
 | `make indexes` | Create the OpenSearch `chunks` + `doc_versions` indexes and the Qdrant `chunks` collection (idempotent); also checks existing mappings and blocks OpenSearch auto-create for them |
 | `make reindex` | **Destructive:** drops both indexes, the Qdrant collection and the `indexer` consumer group; the next `make indexer` replays the topic (~100s). Refuses while the indexer runs. Ask before running. |
 | `make indexer` | Run the indexer on the host: Kafka CDC events -> OpenSearch + Qdrant. Ctrl-C (SIGTERM) stops it after the current batch; first run backfills the topic (~100s) |
+| `make canary` | Update the canary row (tenant `__canary__`) every 10s. The query API serves only while the canary is fresh in both stores, so run it next to `make indexer` |
+| `make api` | Query API on `127.0.0.1:8000` (`POST /search`, `GET /healthz`, `/metrics`, docs at `/docs`) with HS256 dev tokens (`AUTH_DEV_MODE=1`). Needs `make indexer` and `make canary` |
+| `python scripts/mint_token.py eid_9b023657` | Dev token for a HERB employee (tenant = org, groups = product teams); `--sub/--tenant/--group` for anything else, `--list` for examples, `--ttl` up to 3600 (default 900). Use as `Authorization: Bearer <token>` |
+| `make search-check` | Phase 3 done-when check against the running API: fixed exact-id and paraphrase queries (`eval/search_check.json`) in every mode |
+| `make leakage` | Phase 3 leakage suite (`eval/leakage.py`), judged by Postgres, through the API and the index filters alone. `ARGS=--read-only`: sweep + adversarial only (no writes). The full run writes test rows (tenants `leak-a`/`leak-b`, deleted afterwards) and **stops Qdrant, then OpenSearch**. Ask before the full run |
 | `make lint` / `make test` | `ruff check .` / `pytest` (activate `.venv` first). Tests in `test_stores_live.py` use throwaway indexes and skip when the services are down |
 | `make smoke` or `/smoke` | End-to-end check: insert/update/delete a row; verify Kafka events and, if the indexer runs, both indexes plus skipped stale replays, with latencies (`scripts/smoke.py`) |
-| `python scripts/replay_check.py --mode over\|rebuild` | Phase 1 replay check: `over` needs the indexer stopped; `rebuild` compares a full re-index in throwaway indexes |
+| `python scripts/replay_check.py --mode over\|rebuild` | Phase 1 replay check: `over` needs the indexer stopped; `rebuild` compares a full re-index in throwaway indexes. Both refuse while the canary writes |
 | `python scripts/bench_embed.py` | Embedding throughput and single-chunk latency on this machine |
 | `make dlt-list` | Show events parked in the dead-letter topic: offset, status (pending/replayed), doc, LSN, hidden, error |
 | `make dlt-replay` | Re-send pending parked events to the CDC topic on their original partitions (`ARGS='--doc-id 7'`, `ARGS=--dry-run`). Writes to Kafka: ask first. Fix the cause before replaying |
@@ -46,7 +51,7 @@ Compose commands outside make: `docker compose -f docker/docker-compose.yml --en
 | Qdrant | `localhost:6333` | v1.19 (keep within one minor of `qdrant-client`); collection `chunks`, 384-dim cosine; dashboard at `/dashboard` |
 | Prometheus / Grafana | `localhost:9090` / `localhost:3000` | Grafana `admin`/`admin` |
 
-All ports bind to `127.0.0.1` only: none of these services has authentication enabled. CDC topic: `cdc.public.documents`. DLT: `cdc.public.documents.dlt`. Python services run on the host, not in compose: query API metrics on 8000, indexer on 8001.
+All ports bind to `127.0.0.1` only: none of these services has authentication enabled. CDC topic: `cdc.public.documents`. DLT: `cdc.public.documents.dlt`. Python services run on the host, not in compose: query API (and its `/metrics`) on 8000, indexer metrics on 8001 (Phase 5).
 
 ## Layout
 
@@ -55,9 +60,10 @@ All ports bind to `127.0.0.1` only: none of these services has authentication en
 - `data/herb/`: downloaded HERB dataset (gitignored, CC BY-NC 4.0). Rows have `source_type` and `source_id = <Product>/<artifact id>`, matching HERB question citations.
 - `services/indexer`: `worker.py` (wiring: clients, decoder, signals) -> `loop.py` (consume/apply/commit; pause-and-retry on outages; isolate and park bad events) -> `processor.py` (version-guarded batch logic, plan decisions #2-#4) -> `stores.py` (OpenSearch/Qdrant/doc_versions). `failures.py` classifies errors (systemic/poison/fatal), `dlt.py` parks events (`Parker`) and hides their docs (`Hider`), `errors.py` holds exception types, `events.py` parses Debezium envelopes, `chunking.py` splits bodies (200 words, 40 overlap), `embedder.py` wraps bge-small on MPS, `indexes.py` defines and checks mappings.
 - `services/dlt_replayer`: lists and replays parked events (never writes to the stores)
-- `services/query_api`: Phase 3
-- `common/`: shared config (`common/config.py`, env vars with defaults)
-- `eval/`: recall, freshness, leakage evaluation
+- `services/query_api`: `app.py` (FastAPI: auth dependency, strict request/response models, `build()` wiring and startup refusals) -> `search.py` (gate, filter, retrieve, Postgres re-check, ranks) -> `retrieval.py` (parallel BM25 + vector, BM25 score cut, RRF; no client imports) -> `stores.py` (OpenSearch/Qdrant reads, field checks, canary probes). `recheck.py` (Postgres visibility, read-only pool), `health.py` (indexer-health gate).
+- `services/canary`: writes the canary row every `CANARY_INTERVAL_S`
+- `common/`: shared config (`common/config.py`, env vars with defaults), `auth.py` (JWT -> `Caller`), `filters.py` (the one tenant/ACL filter, both store forms), `canary.py` (canary constants)
+- `eval/`: `directory.py` (HERB employees as callers), `leakage.py` (leakage suite), `search_check.json`; recall and freshness come in Phase 6
 - `scripts/`: connector registration, HERB loader (`load_herb.py`), smoke test, replay check, embedding benchmark
 
 ## Rules that must not break
@@ -73,6 +79,13 @@ From `docs/implementation_plan.md` section 3:
 - **Stores are written one at a time:** upsert then delete-older per store, then the version record. A long partial outage can leave the readable store stale; that is handled at query time (Phase 3 health gate), not by hiding on the write path.
 - **Fail closed:** blank tenant, NULL/blank ACL entries, a missing LSN and Debezium's TOAST placeholder are `BadEvent` (parked); TRUNCATE and unknown ops are fatal. Store errors are `StoreError` with ids, statuses and error types only, never row content.
 - **Security (#5):** tenant and principals come only from the auth context, never the request body. The same filter applies inside both searches; never post-filter. Empty ACL means visible to nobody.
+- **Query side (Phase 3):**
+  - Identity only from a verified JWT (`common/auth.verify`): HS256 pinned; `exp`, `iat`, `aud`, `iss`, `sub`, `tenant`, `groups` required; lifetime at most `AUTH_MAX_TTL_S` (1h, which also bounds how long a removed group keeps working). Blank or padded values, a `sub` like `group:X`, and `__` tenants (internal: the canary) are 401s. Principals keep their exact case. Dev mode answers loopback callers only.
+  - Filters only from `common/filters.build(caller, ...)`, which raises rather than return a filter without tenant and ACL. Request bodies are `extra="forbid"`.
+  - Store reads are filtered searches on exact index names: no get/mget/retrieve by id, no `query_string`, no wildcards; never request `acl`, `tenant_id` or vectors. Responses carry ranks, never scores.
+  - Every result set is re-checked against Postgres (row exists, tenant, ACL overlap) before it is cut to `k`, and per-retriever ranks are recounted among visible results; `/answer` (Phase 4) must reuse `SearchService.candidates`.
+  - No single-store fallback: a store, Postgres or the gate failing is a 503 in every mode. The gate refuses while the canary is older than `REVOCATION_SLA_S` (30s) or dated in the future in either store, or `tenant_id`/`acl` aren't plain keyword fields. No result cache exists; adding one needs invalidation bounded by the SLA.
+  - Logs carry doc ids and error types only; the query text travels in the POST body so access logs never hold it.
 
 ## Subagents (`.claude/agents/`)
 
@@ -87,7 +100,7 @@ From `docs/implementation_plan.md` section 3:
 - Dev setup: `python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'`.
 - A PostToolUse hook (`.claude/hooks/ruff-python.sh`) runs `ruff format` and `ruff check --fix` on every Python file edited in the repo; problems ruff can't fix come back as hook errors to fix. Add an import in the same edit as its first use: `--fix` deletes imports that are unused at the moment the hook runs.
 - Keep Python 3.11 compatible (CI): e.g. no `itertools.batched` (3.12+); `services/indexer/stores.py` has a local one.
-- Unit tests must not need the dataset, the stack or heavy libraries (CI installs only ruff and pytest); live tests skip themselves when services are unreachable.
+- Unit tests must not need the dataset, the stack or heavy libraries (CI installs ruff, pytest, pyjwt, fastapi, httpx and prometheus-client); live tests skip themselves when services are unreachable. Keep client libraries (opensearch-py, qdrant-client, psycopg, torch) out of modules the unit tests import, e.g. `retrieval.py` and `search.py`.
 - New settings go in `common/config.py` as env vars with defaults, and in `.env.example`.
 - `.env` is gitignored; never commit secrets (`ANTHROPIC_API_KEY`).
 
@@ -101,6 +114,8 @@ From `docs/implementation_plan.md` section 3:
 - `db/schema.sql` has CHECK constraints: a blank `tenant_id` or a NULL/blank ACL principal is rejected by Postgres itself.
 - A `TRUNCATE documents` reaches the indexer (`skipped.operations=none`) and stops it; rebuild with `make reindex`.
 - Broker auto-create is on: consuming a topic that doesn't exist yet creates it with 1 partition.
+- `/search` answering 503 `index behind: canary age ...` means the canary or the indexer isn't running (or a store is down); `curl localhost:8000/healthz` shows the ages. The API refuses to start without `AUTH_DEV_MODE=1` (`make api` sets it) or if `tenant_id`/`acl` aren't keyword fields.
+- The dev signing secret is generated once into `.auth-dev-secret` (gitignored); tokens from `mint_token.py` work only against an API reading the same file (or the same `AUTH_SECRET`).
 - Never stop or reconfigure the native PostgreSQL 18 (`/Library/PostgreSQL/18`) without asking.
 - Homebrew Python re-execs as `.../Python.app/.../Python`, so `pgrep -f 'python -m services.indexer'` (lowercase) finds nothing; use `pgrep -f services.indexer`.
 - The indexer's consumer group is `indexer`; check lag with `kafka-consumer-groups --describe --group indexer` (see stack-doctor). Its log line `max commit->indexed lag` is huge during a backfill (old commits) and should be under ~1s when live.
