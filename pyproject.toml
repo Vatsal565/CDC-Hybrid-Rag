@@ -5,7 +5,7 @@ description = "Real-time CDC-driven hybrid search & RAG platform"
 requires-python = ">=3.11"
 dependencies = [
   "confluent-kafka[avro,schemaregistry]>=2.5",
-  "psycopg[binary]>=3.2",
+  "psycopg[binary,pool]>=3.2",
   "opensearch-py>=2.6",
   "qdrant-client>=1.19,<1.20",
   "sentence-transformers>=6.1",
@@ -13,6 +13,7 @@ dependencies = [
   "uvicorn>=0.30",
   "prometheus-client>=0.20",
   "anthropic>=0.40",
+  "pyjwt>=2.8",
 ]
 
 [project.optional-dependencies]

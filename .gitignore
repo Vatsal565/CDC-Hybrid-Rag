@@ -10,3 +10,4 @@ __pycache__/
 .vscode/
 .claude/settings.local.json
 data/
+.auth-dev-secret

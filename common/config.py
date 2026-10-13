@@ -19,6 +19,13 @@ class Settings:
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
     embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "64"))
     reranker_model: str = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-base")
+    # Query API identity: HS256 dev tokens only (scripts/mint_token.py); the API refuses to
+    # start without AUTH_DEV_MODE=1. An empty AUTH_SECRET means a random one kept in
+    # .auth-dev-secret (gitignored), shared by the API and the token script.
+    auth_dev_mode: bool = os.getenv("AUTH_DEV_MODE", "0") == "1"
+    auth_secret: str = os.getenv("AUTH_SECRET", "")
+    auth_audience: str = os.getenv("AUTH_AUDIENCE", "cdc-hybrid-rag")
+    auth_issuer: str = os.getenv("AUTH_ISSUER", "cdc-hybrid-rag-dev")
 
 
 settings = Settings()
