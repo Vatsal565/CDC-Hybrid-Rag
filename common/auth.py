@@ -10,8 +10,10 @@ secret, unexpired, issued by and for this service, and carries:
 
 Index filters match principals exactly and case-sensitively, so values are refused rather than
 normalized: blank or padded strings, and a `sub` that would read as a group principal.
+Groups are fixed for a token's lifetime, so removing someone from a team takes effect only
+when their token expires: lifetimes over `max_ttl_s` (AUTH_MAX_TTL_S, 1h) are refused.
 Only dev tokens exist (scripts/mint_token.py); a real identity provider would replace
-`verify`'s key and algorithm, not the claim checks.
+`verify`'s key and algorithm (asymmetric, with a JWKS), not the claim checks.
 """
 
 import os
@@ -48,7 +50,7 @@ class Caller:
         return [self.sub, *(f"group:{g}" for g in self.groups)]
 
 
-def verify(token: str, secret: str, audience: str, issuer: str) -> Caller:
+def verify(token: str, secret: str, audience: str, issuer: str, max_ttl_s: int = 3600) -> Caller:
     if not token:
         raise AuthError("no token")
     try:
@@ -63,6 +65,8 @@ def verify(token: str, secret: str, audience: str, issuer: str) -> Caller:
         )
     except jwt.PyJWTError as exc:
         raise AuthError(f"invalid token: {type(exc).__name__}") from None
+    if claims["exp"] - claims["iat"] > max_ttl_s:
+        raise AuthError(f"token lifetime exceeds {max_ttl_s}s")
     sub = _text(claims["sub"], "sub")
     if sub.lower().startswith("group:"):
         raise AuthError("sub must not look like a group principal")
@@ -90,7 +94,7 @@ def mint(
     secret: str,
     audience: str = settings.auth_audience,
     issuer: str = settings.auth_issuer,
-    ttl_s: int = 3600,
+    ttl_s: int = 900,
     **extra,
 ) -> str:
     """A dev token. `extra` overrides or adds claims (tests use it to build bad tokens)."""

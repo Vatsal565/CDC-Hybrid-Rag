@@ -26,6 +26,8 @@ class Settings:
     auth_secret: str = os.getenv("AUTH_SECRET", "")
     auth_audience: str = os.getenv("AUTH_AUDIENCE", "cdc-hybrid-rag")
     auth_issuer: str = os.getenv("AUTH_ISSUER", "cdc-hybrid-rag-dev")
+    # Longest token lifetime accepted: also the bound on how long a removed group still works.
+    auth_max_ttl_s: int = int(os.getenv("AUTH_MAX_TTL_S", "3600"))
     # Retrieval (plan decision #6): top N from each retriever, fused with RRF.
     retrieve_top_n: int = int(os.getenv("RETRIEVE_TOP_N", "50"))
     rrf_k: int = int(os.getenv("RRF_K", "60"))

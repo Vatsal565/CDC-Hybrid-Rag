@@ -22,7 +22,9 @@ def main() -> int:
     parser.add_argument("--sub")
     parser.add_argument("--tenant")
     parser.add_argument("--group", action="append", default=[], help="repeatable")
-    parser.add_argument("--ttl", type=int, default=3600, help="seconds (default 3600)")
+    parser.add_argument(
+        "--ttl", type=int, default=900, help="seconds (default 900; the API refuses > 3600)"
+    )
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 

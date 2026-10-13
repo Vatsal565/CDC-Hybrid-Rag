@@ -7,9 +7,10 @@ Phase 3 security rules that live here (docs/implementation_plan.md):
   (get/mget/retrieve), so no chunk can bypass the tenant/ACL conditions.
 - Only the fields a response may show are requested: never `acl`, `tenant_id` or vectors.
 - Store failures become `StoreUnavailable` carrying the store and error type only.
-- `check_fields` refuses to serve unless `tenant_id` and `acl` are keyword fields: exact,
-  case-sensitive matching is what the filter relies on.
-- `canary_updated_at` reads only the internal canary tenant, for the health gate.
+- `check_fields` refuses to serve unless `tenant_id` and `acl` are plain keyword fields
+  (no normalizer or other options): exact, case-sensitive matching is what the filter
+  relies on.
+- `canary_updated_at` reads only the canary row (its tenant and source), for the health gate.
 """
 
 from datetime import datetime
@@ -110,17 +111,25 @@ class KeywordIndex:
         except OpenSearchException as exc:
             raise StoreUnavailable(f"opensearch: {type(exc).__name__}") from None
         for field in KEYWORD_FIELDS:
-            found = mapping.get("properties", {}).get(field, {}).get("type")
-            if found != "keyword":
+            found = mapping.get("properties", {}).get(field)
+            if found != {"type": "keyword"}:
                 raise StoreUnavailable(
-                    f"opensearch: {self.index}.{field} is {found!r}, not keyword; "
+                    f"opensearch: {self.index}.{field} is {found!r}, not a plain keyword; "
                     f"refusing to serve (rebuild the indexes)"
                 )
 
     def canary_updated_at(self) -> datetime | None:
         body = {
             "size": 1,
-            "query": {"bool": {"filter": [{"term": {"tenant_id": canary.TENANT}}]}},
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": canary.TENANT}},
+                        {"term": {"source_type": canary.SOURCE_TYPE}},
+                        {"term": {"source_id": canary.SOURCE_ID}},
+                    ]
+                }
+            },
             "sort": [{"updated_at": "desc"}],
             "_source": ["updated_at"],
         }
@@ -169,7 +178,12 @@ class VectorIndex:
     def canary_updated_at(self) -> datetime | None:
         only_canary = models.Filter(
             must=[
-                models.FieldCondition(key="tenant_id", match=models.MatchValue(value=canary.TENANT))
+                models.FieldCondition(key=key, match=models.MatchValue(value=value))
+                for key, value in (
+                    ("tenant_id", canary.TENANT),
+                    ("source_type", canary.SOURCE_TYPE),
+                    ("source_id", canary.SOURCE_ID),
+                )
             ]
         )
         try:

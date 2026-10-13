@@ -38,6 +38,18 @@ class Result:
     vector_rank: int | None
 
 
+def visible_ranks(allowed: list[Candidate]) -> dict[tuple[str, str], int]:
+    """Each retriever's rank counted among the results the caller may see. The raw ranks
+    count dropped docs too, so a gap (1, 3) would reveal that a doc the caller just lost
+    access to still matches the query."""
+    ranks = {}
+    for name in ("bm25", "vector"):
+        mine = sorted((c for c in allowed if name in c.ranks), key=lambda c: c.ranks[name])
+        for i, c in enumerate(mine, start=1):
+            ranks[(name, c.hit.chunk_id)] = i
+    return ranks
+
+
 class SearchService:
     def __init__(self, retriever: Retriever, recheck: Recheck, gate: Health):
         self.retriever, self.recheck, self.gate = retriever, recheck, gate
@@ -60,7 +72,9 @@ class SearchService:
         return [c for c in found if c.hit.doc_id in allowed]
 
     def search(self, caller: Caller, query: str, mode: str, k: int, **window) -> list[Result]:
-        kept = self.candidates(caller, query, mode, **window)[:k]
+        allowed = self.candidates(caller, query, mode, **window)
+        ranks = visible_ranks(allowed)
+        kept = allowed[:k]
         return [
             Result(
                 rank=i,
@@ -71,8 +85,8 @@ class SearchService:
                 source_type=c.hit.source_type,
                 source_id=c.hit.source_id,
                 updated_at=c.hit.updated_at,
-                bm25_rank=c.ranks.get("bm25"),
-                vector_rank=c.ranks.get("vector"),
+                bm25_rank=ranks.get(("bm25", c.hit.chunk_id)),
+                vector_rank=ranks.get(("vector", c.hit.chunk_id)),
             )
             for i, c in enumerate(kept, start=1)
         ]

@@ -22,6 +22,7 @@ UPSERT = """
 INSERT INTO documents (tenant_id, title, body, acl_principals, source_type, source_id)
 VALUES (%(tenant)s, 'canary', %(body)s, %(acl)s, %(source_type)s, %(source_id)s)
 ON CONFLICT (source_type, source_id) DO UPDATE SET body = EXCLUDED.body
+    WHERE documents.tenant_id = %(tenant)s
 RETURNING id
 """
 
@@ -35,7 +36,13 @@ def write(conn: psycopg.Connection) -> int:
         "source_type": canary.SOURCE_TYPE,
         "source_id": canary.SOURCE_ID,
     }
-    return conn.execute(UPSERT, params).fetchone()[0]
+    row = conn.execute(UPSERT, params).fetchone()
+    if row is None:  # the source key belongs to a row outside the canary tenant
+        raise RuntimeError(
+            f"a row outside {canary.TENANT} holds source "
+            f"({canary.SOURCE_TYPE!r}, {canary.SOURCE_ID!r}); refusing to touch it"
+        )
+    return row[0]
 
 
 def main() -> None:

@@ -64,6 +64,14 @@ def test_docs_postgres_rejects_are_dropped_before_cutting_to_k():
     assert check.asked == [(CALLER, {1, 2, 3, 4})]
 
 
+def test_shown_ranks_skip_docs_the_caller_cannot_see():
+    svc, *_ = service(bm25=(1, 2, 3), vector=(3, 4), allowed=(2, 3, 4))
+    results = {r.doc_id: r for r in svc.search(CALLER, "q", "hybrid", k=10)}
+    assert results[2].bm25_rank == 1  # doc 1 (dropped) was bm25 rank 1
+    assert results[3].bm25_rank == 2
+    assert (results[3].vector_rank, results[4].vector_rank) == (1, 2)
+
+
 def test_filter_comes_from_the_caller_and_reaches_both_stores():
     svc, kw, vec, _ = service()
     svc.search(CALLER, "q", "hybrid", k=5)

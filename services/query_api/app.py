@@ -5,6 +5,9 @@ no tenant or principal fields and rejects unknown ones, and no header or query p
 read for identity, so a caller can't name another tenant. The query text travels in the body,
 not the URL, so access logs never contain it; application logs carry doc ids only.
 
+Dev tokens are signed with a shared secret, so in dev mode the API also answers only callers
+on this machine (`loopback_only`), however it is launched.
+
 `create_app` takes its dependencies so tests can run it with fakes; `build` wires the real
 stores (`uvicorn --factory services.query_api.app:build`, or `python -m services.query_api`).
 """
@@ -16,7 +19,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import Counter, Histogram, make_asgi_app
@@ -33,6 +36,7 @@ log = logging.getLogger("query_api")
 REQUESTS = Counter("query_requests_total", "Query API requests", ["endpoint", "mode", "status"])
 LATENCY = Histogram("query_latency_seconds", "Query API request latency", ["endpoint", "mode"])
 CHALLENGE = {"WWW-Authenticate": "Bearer"}
+LOOPBACK = {"127.0.0.1", "::1"}
 
 
 class SearchRequest(BaseModel):
@@ -78,10 +82,18 @@ class Deps:
     verify: Callable[[str], Caller]  # token -> caller, raises AuthError
 
 
-def create_app(deps: Deps) -> FastAPI:
+def create_app(deps: Deps, loopback_only: bool = False) -> FastAPI:
     app = FastAPI(title="CDC hybrid RAG query API", version="0.3.0")
     app.mount("/metrics", make_asgi_app())
     bearer = HTTPBearer(auto_error=False)
+
+    if loopback_only:
+
+        @app.middleware("http")
+        async def local_callers_only(request: Request, call_next):
+            if request.client is None or request.client.host not in LOOPBACK:
+                return JSONResponse({"detail": "dev mode answers local callers only"}, 403)
+            return await call_next(request)
 
     def caller(
         creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -108,6 +120,9 @@ def create_app(deps: Deps) -> FastAPI:
             status = "503"
             log.warning("search refused: %s", exc)
             raise HTTPException(503, f"search unavailable: {exc}") from None
+        except Exception:
+            status = "500"
+            raise
         finally:
             REQUESTS.labels("search", req.mode, status).inc()
             LATENCY.labels("search", req.mode).observe(time.perf_counter() - started)
@@ -130,6 +145,8 @@ def build() -> FastAPI:
     secret = auth.dev_secret()
     if len(secret) < 32:
         raise SystemExit("refusing to start: AUTH_SECRET must be at least 32 characters")
+    if not settings.auth_audience.strip() or not settings.auth_issuer.strip():
+        raise SystemExit("refusing to start: AUTH_AUDIENCE and AUTH_ISSUER must be set")
 
     from opensearchpy import OpenSearch
     from qdrant_client import QdrantClient
@@ -166,7 +183,12 @@ def build() -> FastAPI:
     )
     gate = Gate({"opensearch": keyword, "qdrant": vector}, recheck.now, settings.revocation_sla_s)
     verify = partial(
-        auth.verify, secret=secret, audience=settings.auth_audience, issuer=settings.auth_issuer
+        auth.verify,
+        secret=secret,
+        audience=settings.auth_audience,
+        issuer=settings.auth_issuer,
+        max_ttl_s=settings.auth_max_ttl_s,
     )
     log.warning("dev auth: accepting HS256 tokens from scripts/mint_token.py")
-    return create_app(Deps(SearchService(retriever, recheck, gate), gate.status, verify))
+    deps = Deps(SearchService(retriever, recheck, gate), gate.status, verify)
+    return create_app(deps, loopback_only=True)

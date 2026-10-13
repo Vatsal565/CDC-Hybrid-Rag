@@ -66,6 +66,14 @@ def test_any_unhealthy_store_closes_the_gate(store, match):
     assert g.status()["serving"] is False
 
 
+def test_a_canary_from_the_future_closes_the_gate():
+    g, *_ = gate(opensearch=Store(age_s=-60))
+    with pytest.raises(StoreUnavailable, match="future"):
+        g.check()
+    g, *_ = gate(opensearch=Store(age_s=-1))  # within clock tolerance
+    g.check()
+
+
 def test_postgres_clock_unreachable_closes_the_gate():
     def no_clock():
         raise StoreUnavailable("postgres: OperationalError")

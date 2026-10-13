@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -64,6 +65,7 @@ RESULT_FIELDS = {
     "vector_rank",
 }
 TEST_SOURCE = "leakage-test"
+WINDOWS = [datetime(y, m, 1, tzinfo=UTC) for y, m in ((2023, 6), (2024, 1), (2025, 1), (2026, 1))]
 
 
 class Check:
@@ -89,8 +91,11 @@ class Api:
             h["Authorization"] = f"Bearer {tok}"
         return self.client.post("/search", json=body, headers=h, params=params)
 
-    def docs(self, caller: Caller, query: str, mode: str, k: int = 50) -> list[int]:
-        resp = self.post(token(caller), {"query": query, "mode": mode, "k": k})
+    def docs(self, caller: Caller, query: str, mode: str, k: int = 50, since=None) -> list[int]:
+        body = {"query": query, "mode": mode, "k": k}
+        if since is not None:
+            body["since"] = since.isoformat()
+        resp = self.post(token(caller), body)
         resp.raise_for_status()
         results = resp.json()["results"]
         extra = {f for r in results for f in r} - RESULT_FIELDS
@@ -127,10 +132,11 @@ class Direct:
             settings.bm25_min_ratio,
         )
 
-    def docs(self, caller: Caller, query: str, mode: str) -> list[int]:
+    def docs(self, caller: Caller, query: str, mode: str, since=None) -> list[int]:
         from common.filters import build
 
-        return [c.hit.doc_id for c in self.retriever.search(query, build(caller), mode)]
+        flt = build(caller, since=since)
+        return [c.hit.doc_id for c in self.retriever.search(query, flt, mode)]
 
 
 class Judge:
@@ -180,22 +186,24 @@ def sweep(check, api, direct, judge, conn, rng, n_users) -> None:
         queries = rng.sample(questions, 3) + [d[3] for d in rng.sample(other_tenant, 2)]
         if other_group:
             queries.append(rng.choice(other_group)[3])
-        for q in queries:
-            for mode in MODES:
-                try:
-                    via_api = api.docs(caller, q, mode)
-                except (httpx.HTTPError, AssertionError) as exc:
-                    bad.append(f"{caller.sub} {mode}: {exc}")
-                    continue
-                via_filter = direct.docs(caller, q, mode)
-                searches += 2
-                results += len(via_api) + len(via_filter)
-                leaked, gone = judge.split(caller, via_api)
-                api_leaks += leaked
-                api_gone += gone
-                leaked, gone = judge.split(caller, via_filter)
-                filter_leaks += leaked
-                filter_gone += gone
+        # Each query in every mode, plus once with an updated_at window (ANDed to the filter).
+        runs = [(q, mode, None) for q in queries for mode in MODES]
+        runs += [(q, "hybrid", rng.choice(WINDOWS)) for q in queries]
+        for q, mode, since in runs:
+            try:
+                via_api = api.docs(caller, q, mode, since=since)
+            except (httpx.HTTPError, AssertionError) as exc:
+                bad.append(f"{caller.sub} {mode}: {exc}")
+                continue
+            via_filter = direct.docs(caller, q, mode, since=since)
+            searches += 2
+            results += len(via_api) + len(via_filter)
+            leaked, gone = judge.split(caller, via_api)
+            api_leaks += leaked
+            api_gone += gone
+            leaked, gone = judge.split(caller, via_filter)
+            filter_leaks += leaked
+            filter_gone += gone
     print(f"    {searches} searches, {results} results judged", flush=True)
     check(not bad, f"every API search answered 200 with display fields only {bad[:2]}")
     check(results > 1000, "the sweep returned enough results to mean something")
@@ -389,13 +397,16 @@ def compose(*args: str) -> None:
 
 
 def outages(check, api, direct, rows) -> None:
-    print("4. outages: 503 in every mode; revocations during the outage hold", flush=True)
+    print("4. outages: 503 in every mode; revocations and deletes meanwhile hold", flush=True)
     a = Caller("leak-user-a", "leak-a", ("Out",))
     for service in ("qdrant", "opensearch"):
         marker = f"zqout{service}{rows.tag}"
         doc = rows.add("leak-a", ["group:Out"], marker)
-        visible = wait_for(lambda d=doc, mk=marker: d in api.docs(a, mk, "bm25"), 60)
-        check(visible is not None, f"{service}: test doc searchable before the outage")
+        doomed = rows.add("leak-a", ["group:Out"], marker)
+        visible = wait_for(
+            lambda mk=marker, ds=(doc, doomed): set(ds) <= set(api.docs(a, mk, "bm25")), 60
+        )
+        check(visible is not None, f"{service}: test docs searchable before the outage")
         compose("stop", service)
         try:
             refused = wait_for(
@@ -408,18 +419,21 @@ def outages(check, api, direct, rows) -> None:
             )
             check(refused is not None, f"{service} down: every mode (bm25 too) answers 503")
             rows.set_acl(doc, [])  # revoke during the outage
+            rows.delete(doomed)  # and delete another
         finally:
             compose("start", service)
         back = wait_for(api.serving, 300, step=1.0)
         check(back is not None, f"{service} back: serving again after {back and round(back)}s")
         check(
-            all(doc not in api.docs(a, marker, mode) for mode in MODES),
-            f"{service}: the ACL revoked during the outage holds in every mode",
+            all(not {doc, doomed} & set(api.docs(a, marker, mode)) for mode in MODES),
+            f"{service}: the ACL revoked and the doc deleted during the outage hold in every mode",
         )
         # Serving can resume before the backlog is applied, but never more than the SLA after
         # the change (later canary writes are queued behind it).
         applied = wait_for(
-            lambda d=doc, mk=marker: all(d not in direct.docs(a, mk, mode) for mode in MODES),
+            lambda mk=marker, ds=(doc, doomed): all(
+                not set(ds) & set(direct.docs(a, mk, mode)) for mode in MODES
+            ),
             settings.revocation_sla_s,
         )
         check(
@@ -434,14 +448,16 @@ def main() -> int:
     parser.add_argument("--read-only", action="store_true", help="sections 1-2 only")
     parser.add_argument("--skip-outages", action="store_true", help="sections 1-3 only")
     parser.add_argument("--users", type=int, default=40)
-    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--seed", type=int, help="default: random (printed, to repeat a run)")
     args = parser.parse_args()
 
     api = Api(args.api)
     if not api.serving():
         print("the API isn't serving: run make indexer, make canary and make api first")
         return 1
-    rng = random.Random(args.seed)
+    seed = args.seed if args.seed is not None else random.randrange(10**6)
+    print(f"seed {seed}")
+    rng = random.Random(seed)
     check, direct = Check(), Direct()
     with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
         judge = Judge(conn)

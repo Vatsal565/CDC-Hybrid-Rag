@@ -156,3 +156,25 @@ def test_healthz_and_metrics(api):
     metrics = client.get("/metrics/")
     assert metrics.status_code == 200
     assert 'query_requests_total{endpoint="search",mode="hybrid",status="200"}' in metrics.text
+
+
+def test_dev_mode_answers_local_callers_only():
+    deps = Deps(FakeSearch(), lambda: {"serving": True}, lambda t: verify(t, SECRET, AUD, ISS))
+    remote = TestClient(create_app(deps, loopback_only=True))  # client host "testclient"
+    assert remote.post("/search", json={"query": "a"}, headers=bearer()).status_code == 403
+    assert remote.get("/healthz").status_code == 403
+    local = TestClient(create_app(deps, loopback_only=True), client=("127.0.0.1", 50000))
+    assert local.post("/search", json={"query": "a"}, headers=bearer()).status_code == 200
+
+
+def test_unexpected_errors_are_counted_as_500():
+    class Broken(FakeSearch):
+        def search(self, *a, **kw):
+            raise RuntimeError("bug")
+
+    deps = Deps(Broken(), lambda: {"serving": True}, lambda t: verify(t, SECRET, AUD, ISS))
+    client = TestClient(create_app(deps), raise_server_exceptions=False)
+    body = {"query": "a", "mode": "vector"}
+    assert client.post("/search", json=body, headers=bearer()).status_code == 500
+    metrics = client.get("/metrics/").text
+    assert 'query_requests_total{endpoint="search",mode="vector",status="500"}' in metrics

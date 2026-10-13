@@ -31,9 +31,17 @@ DOCS = [
     (3, "tableau", ["group:ActionGenie"], "2024-01-10T00:00:00Z", [1.0, 0.0, 0.0, 0.0]),
     (4, "slack", [], "2024-01-10T00:00:00Z", [1.0, 0.0, 0.0, 0.0]),
     (5, "slack", ["eid_1"], "2024-03-01T00:00:00Z", [0.8, 0.2, 0.0, 0.0]),
+    (6, "slack", ["group:actiongenie"], "2024-01-10T00:00:00Z", [1.0, 0.0, 0.0, 0.0]),
+    (7, "slack", ["EID_1"], "2024-01-10T00:00:00Z", [1.0, 0.0, 0.0, 0.0]),
     (9, canary.TENANT, canary.ACL, "2026-10-13T08:00:05.250000Z", [1.0, 0.0, 0.0, 0.0]),
 ]
 CALLER = Caller("eid_1", "slack", ("ActionGenie",))
+
+
+def source(tenant: str, doc_id: int) -> tuple[str, str]:
+    if tenant == canary.TENANT:
+        return canary.SOURCE_TYPE, canary.SOURCE_ID
+    return "slack", f"P/{doc_id}"
 
 
 @pytest.fixture(scope="module")
@@ -56,7 +64,7 @@ def indexes():
     }
     ensure_indexes(os_client, qdrant, DIMS, **names)
     chunks = [
-        Chunk(f"{d}:0", d, 0, tenant, acl, f"Doc {d}", TEXT, "slack", f"P/{d}", at, 10)
+        Chunk(f"{d}:0", d, 0, tenant, acl, f"Doc {d}", TEXT, *source(tenant, d), at, 10)
         for d, tenant, acl, at, _ in DOCS
     ]
     vectors = [v for *_, v in DOCS]
@@ -76,6 +84,7 @@ def test_both_retrievers_return_only_the_callers_tenant_and_acl(indexes):
     keyword, vector = indexes
     flt = build(CALLER)
     # 2: same tenant, other group. 3: same group name, other tenant. 4: empty ACL.
+    # 6, 7: the caller's group and user id in another case. 9: the canary.
     assert docs(keyword.search("alert digest", flt, 50)) == {1, 5}
     assert docs(vector.search([1.0, 0.0, 0.0, 0.0], flt, 50)) == {1, 5}
 
@@ -151,7 +160,7 @@ def test_fields_that_are_not_keyword_refuse_to_serve(indexes):
         name, vectors_config=qdrant_client.models.VectorParams(size=DIMS, distance="Cosine")
     )
     try:
-        with pytest.raises(StoreUnavailable, match="not keyword"):
+        with pytest.raises(StoreUnavailable, match="not a plain keyword"):
             KeywordIndex(keyword.client, name).check_fields()
         with pytest.raises(StoreUnavailable, match="not keyword"):
             VectorIndex(vector.client, name).check_fields()
@@ -160,3 +169,27 @@ def test_fields_that_are_not_keyword_refuse_to_serve(indexes):
     finally:
         keyword.client.indices.delete(index=name)
         vector.client.delete_collection(name)
+
+
+def test_a_keyword_with_a_normalizer_refuses_to_serve(indexes):
+    keyword, _ = indexes
+    name = f"test_normalized_{uuid.uuid4().hex[:8]}"
+    keyword.client.indices.create(
+        index=name,
+        body={
+            "settings": {
+                "analysis": {"normalizer": {"lc": {"type": "custom", "filter": ["lowercase"]}}}
+            },
+            "mappings": {
+                "properties": {
+                    "tenant_id": {"type": "keyword"},
+                    "acl": {"type": "keyword", "normalizer": "lc"},
+                }
+            },
+        },
+    )
+    try:
+        with pytest.raises(StoreUnavailable, match="acl .* not a plain keyword"):
+            KeywordIndex(keyword.client, name).check_fields()
+    finally:
+        keyword.client.indices.delete(index=name)

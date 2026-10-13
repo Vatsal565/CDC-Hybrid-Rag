@@ -92,3 +92,12 @@ def test_dev_secret_is_created_once_and_owner_only(tmp_path):
     assert len(first) >= 32
     assert dev_secret(path) == first
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_lifetime_over_the_limit_is_rejected():
+    now = int(time.time())
+    assert check(token(iat=now, exp=now + 3600)).sub == "eid_1"
+    with pytest.raises(AuthError, match="lifetime"):
+        check(token(iat=now, exp=now + 3601))
+    with pytest.raises(AuthError, match="lifetime"):
+        verify(token(iat=now, exp=now + 901), SECRET, AUD, ISS, max_ttl_s=900)

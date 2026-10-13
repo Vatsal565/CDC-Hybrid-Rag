@@ -20,6 +20,8 @@ from typing import Protocol
 
 from services.query_api.retrieval import StoreUnavailable
 
+FUTURE_TOLERANCE_S = 2.0  # a canary dated later than this can't vouch for anything
+
 
 class Probed(Protocol):
     def check_fields(self) -> None: ...
@@ -82,6 +84,9 @@ class Gate:
                 self.ages[name] = (now - at).total_seconds()
         except StoreUnavailable as exc:
             return str(exc)
+        future = [name for name, age in self.ages.items() if age < -FUTURE_TOLERANCE_S]
+        if future:
+            return f"canary dated in the future in {', '.join(future)}; check the canary row"
         stale = {name: age for name, age in self.ages.items() if age > self.sla_s}
         if stale:
             ages = ", ".join(f"{name} {age:.0f}s" for name, age in stale.items())
