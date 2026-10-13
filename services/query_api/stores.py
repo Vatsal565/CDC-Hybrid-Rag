@@ -7,7 +7,12 @@ Phase 3 security rules that live here (docs/implementation_plan.md):
   (get/mget/retrieve), so no chunk can bypass the tenant/ACL conditions.
 - Only the fields a response may show are requested: never `acl`, `tenant_id` or vectors.
 - Store failures become `StoreUnavailable` carrying the store and error type only.
+- `check_fields` refuses to serve unless `tenant_id` and `acl` are keyword fields: exact,
+  case-sensitive matching is what the filter relies on.
+- `canary_updated_at` reads only the internal canary tenant, for the health gate.
 """
+
+from datetime import datetime
 
 import httpx
 from opensearchpy import OpenSearch
@@ -15,6 +20,7 @@ from opensearchpy.exceptions import OpenSearchException
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import ApiException
 
+from common import canary
 from common.filters import SearchFilter
 from services.query_api.retrieval import Hit, StoreUnavailable
 
@@ -22,6 +28,7 @@ MATCH_FIELDS = ["title", "text", "title.exact", "text.exact"]
 RETURN_FIELDS = ["doc_id", "chunk_no", "title", "text", "source_type", "source_id", "updated_at"]
 SNIPPET_CHARS = 240
 TIMEOUT_S = 10
+KEYWORD_FIELDS = ("tenant_id", "acl")
 
 
 def exact_name(name: str) -> str:
@@ -96,6 +103,33 @@ class KeywordIndex:
             for h in resp["hits"]["hits"]
         ]
 
+    def check_fields(self) -> None:
+        try:
+            mapping = self.client.indices.get_mapping(index=self.index)[self.index]["mappings"]
+        except OpenSearchException as exc:
+            raise StoreUnavailable(f"opensearch: {type(exc).__name__}") from None
+        for field in KEYWORD_FIELDS:
+            found = mapping.get("properties", {}).get(field, {}).get("type")
+            if found != "keyword":
+                raise StoreUnavailable(
+                    f"opensearch: {self.index}.{field} is {found!r}, not keyword; "
+                    f"refusing to serve (rebuild the indexes)"
+                )
+
+    def canary_updated_at(self) -> datetime | None:
+        body = {
+            "size": 1,
+            "query": {"bool": {"filter": [{"term": {"tenant_id": canary.TENANT}}]}},
+            "sort": [{"updated_at": "desc"}],
+            "_source": ["updated_at"],
+        }
+        try:
+            resp = self.client.search(index=self.index, body=body, request_timeout=TIMEOUT_S)
+        except OpenSearchException as exc:
+            raise StoreUnavailable(f"opensearch: {type(exc).__name__}") from None
+        hits = resp["hits"]["hits"]
+        return datetime.fromisoformat(hits[0]["_source"]["updated_at"]) if hits else None
+
 
 class VectorIndex:
     def __init__(self, client: QdrantClient, collection: str):
@@ -116,3 +150,37 @@ class VectorIndex:
         except (ApiException, httpx.HTTPError) as exc:
             raise StoreUnavailable(f"qdrant: {type(exc).__name__}") from None
         return [to_hit(p.payload) for p in resp.points]
+
+    def check_fields(self) -> None:
+        try:
+            schema = self.client.get_collection(self.collection).payload_schema
+        except (ApiException, httpx.HTTPError) as exc:
+            raise StoreUnavailable(f"qdrant: {type(exc).__name__}") from None
+        for field in KEYWORD_FIELDS:
+            found = schema.get(field)
+            if found is None or found.data_type != models.PayloadSchemaType.KEYWORD:
+                kind = found and found.data_type
+                raise StoreUnavailable(
+                    f"qdrant: {self.collection}.{field} has payload index {kind!r}, not "
+                    f"keyword; refusing to serve (rebuild the indexes)"
+                )
+
+    def canary_updated_at(self) -> datetime | None:
+        only_canary = models.Filter(
+            must=[
+                models.FieldCondition(key="tenant_id", match=models.MatchValue(value=canary.TENANT))
+            ]
+        )
+        try:
+            points, _ = self.client.scroll(
+                self.collection,
+                scroll_filter=only_canary,
+                limit=10,
+                with_payload=["updated_at"],
+                with_vectors=False,
+                timeout=TIMEOUT_S,
+            )
+        except (ApiException, httpx.HTTPError) as exc:
+            raise StoreUnavailable(f"qdrant: {type(exc).__name__}") from None
+        times = [datetime.fromisoformat(p.payload["updated_at"]) for p in points]
+        return max(times, default=None)

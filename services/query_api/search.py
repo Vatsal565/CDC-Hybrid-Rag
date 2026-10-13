@@ -1,4 +1,4 @@
-"""/search from verified caller to results: filter, retrieve, re-check, rank.
+"""/search from verified caller to results: health gate, filter, retrieve, re-check, rank.
 
 Tenant and principals come only from the `Caller` (a verified token). Results carry ranks,
 never scores, and only display fields: never ACLs, tenants or vectors.
@@ -20,6 +20,10 @@ class Recheck(Protocol):
     def visible(self, caller: Caller, doc_ids: set[int]) -> set[int]: ...
 
 
+class Health(Protocol):
+    def check(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class Result:
     rank: int
@@ -35,8 +39,8 @@ class Result:
 
 
 class SearchService:
-    def __init__(self, retriever: Retriever, recheck: Recheck):
-        self.retriever, self.recheck = retriever, recheck
+    def __init__(self, retriever: Retriever, recheck: Recheck, gate: Health):
+        self.retriever, self.recheck, self.gate = retriever, recheck, gate
 
     def candidates(
         self,
@@ -47,6 +51,7 @@ class SearchService:
         until: datetime | None = None,
     ) -> list[Candidate]:
         """Fused candidates the caller may see according to Postgres, best first."""
+        self.gate.check()
         found = self.retriever.search(query, build(caller, since, until), mode)
         allowed = self.recheck.visible(caller, {c.hit.doc_id for c in found})
         if dropped := sorted({c.hit.doc_id for c in found} - allowed):

@@ -33,6 +33,10 @@ class Settings:
     query_instruction: str = os.getenv(
         "QUERY_INSTRUCTION", "Represent this sentence for searching relevant passages: "
     )
+    # Health gate: the API refuses to serve when the canary row (written every
+    # CANARY_INTERVAL_S) is older than REVOCATION_SLA_S in either store.
+    canary_interval_s: float = float(os.getenv("CANARY_INTERVAL_S", "10"))
+    revocation_sla_s: float = float(os.getenv("REVOCATION_SLA_S", "30"))
 
 
 settings = Settings()

@@ -12,6 +12,7 @@ import pytest
 opensearchpy = pytest.importorskip("opensearchpy")
 qdrant_client = pytest.importorskip("qdrant_client")
 
+from common import canary
 from common.auth import Caller
 from common.config import settings
 from common.filters import build
@@ -30,6 +31,7 @@ DOCS = [
     (3, "tableau", ["group:ActionGenie"], "2024-01-10T00:00:00Z", [1.0, 0.0, 0.0, 0.0]),
     (4, "slack", [], "2024-01-10T00:00:00Z", [1.0, 0.0, 0.0, 0.0]),
     (5, "slack", ["eid_1"], "2024-03-01T00:00:00Z", [0.8, 0.2, 0.0, 0.0]),
+    (9, canary.TENANT, canary.ACL, "2026-10-13T08:00:05.250000Z", [1.0, 0.0, 0.0, 0.0]),
 ]
 CALLER = Caller("eid_1", "slack", ("ActionGenie",))
 
@@ -129,3 +131,31 @@ def test_wildcard_names_are_refused():
     for name in ("chunks*", "*", "a,b", "_all", ".hidden"):
         with pytest.raises(ValueError):
             KeywordIndex(None, name)
+
+
+def test_canary_time_is_read_from_both_stores(indexes):
+    expected = datetime(2026, 10, 13, 8, 0, 5, 250000, tzinfo=UTC)
+    for store in indexes:
+        store.check_fields()
+        assert store.canary_updated_at() == expected
+
+
+def test_fields_that_are_not_keyword_refuse_to_serve(indexes):
+    keyword, vector = indexes
+    name = f"test_badmap_{uuid.uuid4().hex[:8]}"
+    keyword.client.indices.create(
+        index=name, body={"mappings": {"properties": {"tenant_id": {"type": "text"}}}}
+    )
+    vector.client.create_collection(
+        name, vectors_config=qdrant_client.models.VectorParams(size=DIMS, distance="Cosine")
+    )
+    try:
+        with pytest.raises(StoreUnavailable, match="not keyword"):
+            KeywordIndex(keyword.client, name).check_fields()
+        with pytest.raises(StoreUnavailable, match="not keyword"):
+            VectorIndex(vector.client, name).check_fields()
+        with pytest.raises(StoreUnavailable):  # no updated_at mapping to sort on
+            KeywordIndex(keyword.client, name).canary_updated_at()
+    finally:
+        keyword.client.indices.delete(index=name)
+        vector.client.delete_collection(name)

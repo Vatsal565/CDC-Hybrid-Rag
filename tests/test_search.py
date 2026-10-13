@@ -31,10 +31,19 @@ class Recheck:
         return self.allowed & doc_ids
 
 
-def service(bm25=(1, 2, 3), vector=(3, 4), allowed=(1, 2, 3, 4), fail=False):
+class Gate:
+    def __init__(self, reason=None):
+        self.reason = reason
+
+    def check(self):
+        if self.reason:
+            raise StoreUnavailable(self.reason)
+
+
+def service(bm25=(1, 2, 3), vector=(3, 4), allowed=(1, 2, 3, 4), fail=False, gate=None):
     kw, vec, check = Store(bm25), Store(vector), Recheck(allowed, fail)
     r = Retriever(kw, vec, lambda q: [0.0], top_n=50, rrf_k=60)
-    return SearchService(r, check), kw, vec, check
+    return SearchService(r, check, gate or Gate()), kw, vec, check
 
 
 def test_results_are_ranked_with_each_retrievers_rank_and_no_scores():
@@ -73,3 +82,11 @@ def test_nothing_found_asks_postgres_nothing():
     svc, _, _, check = service(bm25=(), vector=())
     assert svc.search(CALLER, "q", "hybrid", k=5) == []
     assert check.asked == [(CALLER, set())]
+
+
+def test_a_closed_gate_stops_the_search_before_any_store_is_asked():
+    svc, kw, vec, check = service(gate=Gate("index behind"))
+    for mode in ("hybrid", "bm25", "vector"):
+        with pytest.raises(StoreUnavailable, match="index behind"):
+            svc.search(CALLER, "q", mode, k=5)
+    assert kw.filters == [] and vec.filters == [] and check.asked == []

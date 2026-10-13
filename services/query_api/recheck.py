@@ -7,6 +7,8 @@ caller's tenant and list one of the caller's principals in its ACL; anything els
 Mandatory for /answer (Phase 4); also applied to every /search, at one indexed query each.
 """
 
+from datetime import datetime
+
 import psycopg
 from psycopg_pool import ConnectionPool
 
@@ -51,3 +53,11 @@ class PostgresRecheck:
         except psycopg.Error as exc:
             raise StoreUnavailable(f"postgres: {type(exc).__name__}") from None
         return {row[0] for row in rows}
+
+    def now(self) -> datetime:
+        """Postgres's clock: canary ages are measured on the clock that stamped them."""
+        try:
+            with self.pool.connection() as conn:
+                return conn.execute("SELECT now()").fetchone()[0]
+        except psycopg.Error as exc:
+            raise StoreUnavailable(f"postgres: {type(exc).__name__}") from None

@@ -8,6 +8,7 @@
                 ones: same chunk ids, text, metadata and LSNs; vectors equal within float
                 tolerance (GPU batching can change the last digits). Nothing else may write to
                 Postgres meanwhile; the running indexer is fine.
+Both modes refuse to start while the canary (`make canary`) is writing: stop it first.
 
 Usage: python scripts/replay_check.py --mode over|rebuild    exit 0 = identical, 1 = not
 """
@@ -24,6 +25,7 @@ from confluent_kafka.admin import AdminClient
 from opensearchpy import OpenSearch, helpers
 from qdrant_client import QdrantClient
 
+from common import canary
 from common.config import settings
 from services.indexer.embedder import Embedder
 from services.indexer.indexes import ensure_indexes
@@ -48,6 +50,19 @@ def snapshot(os_client: OpenSearch, qdrant: QdrantClient, index: str, collection
             points[f"{p.payload['doc_id']}:{p.payload['chunk_no']}"] = (p.payload, p.vector)
         if offset is None:
             return os_docs, points
+
+
+def canary_running() -> bool:
+    """True if the canary row changed recently: its writes would make the indexes differ."""
+    import psycopg
+
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        row = conn.execute(
+            "SELECT now() - max(updated_at) < make_interval(secs => %s) FROM documents "
+            "WHERE tenant_id = %s",
+            (3 * settings.canary_interval_s, canary.TENANT),
+        ).fetchone()
+    return bool(row[0])
 
 
 def replay(processor: BatchProcessor) -> tuple[int, int, int]:
@@ -110,6 +125,11 @@ def main() -> int:
     parser.add_argument("--mode", choices=["over", "rebuild"], required=True)
     args = parser.parse_args()
 
+    if canary_running():
+        print(
+            "refusing while the canary is writing (its changes would show as differences); stop it"
+        )
+        return 1
     if args.mode == "over":
         admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap})
         group = admin.describe_consumer_groups([settings.indexer_group_id])
