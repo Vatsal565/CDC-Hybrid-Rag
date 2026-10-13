@@ -1,46 +1,194 @@
 # Real-Time CDC-Driven Hybrid Search & RAG Platform
 
-Postgres changes stream through Debezium and Kafka into a hybrid index (OpenSearch BM25 + Qdrant vectors),
-queried with tenant/ACL filtering, RRF fusion, reranking and an LLM-grounded answer.
+Postgres changes stream through Debezium and Kafka into a hybrid index (OpenSearch BM25 + Qdrant vectors), queried with tenant/ACL filtering, RRF fusion, reranking and an LLM-grounded answer.
 
-- Idea: [docs/project_idea.md](docs/project_idea.md)
-- Architecture: [docs/architecture.md](docs/architecture.md)
-- Plan: [docs/implementation_plan.md](docs/implementation_plan.md)
+- An edit, delete or permission change in Postgres is searchable (or gone) in about a second.
+- Every search is filtered to the caller's tenant and groups inside both indexes, then re-checked against Postgres.
+- If either index falls behind or goes down, the API refuses to answer rather than serve stale results.
 
-## Quickstart
+Docs:
+- [Project idea](docs/project_idea.md)
+- [Architecture](docs/architecture.md)
+- [Implementation plan and status](docs/implementation_plan.md)
+- [Dataset](docs/dataset.md)
+- [Embedding bake-off](docs/embedding_bakeoff.md)
+
+Status: Phases 0-3 done (CDC pipeline, indexer, reliability/DLT, query API with hybrid search and security checks). Phase 4 (rerank + grounded answer) is next.
+
+## Run it from scratch on a new machine
+
+### 1. Prerequisites
+
+| Need | Notes |
+|---|---|
+| Docker Desktop (or Docker Engine + Compose v2) | Give it at least **6 GB of memory** (Settings -> Resources). |
+| Python **3.11 or newer** | Check with `python3 --version`. On macOS: `brew install python@3.13`, then use `python3.13` below. |
+| git, make, curl | Preinstalled on macOS (`xcode-select --install` if missing). |
+| ~15 GB free disk | Docker images, the HERB dataset, the embedding model. |
+| Free ports | 5433, 9092, 8081, 8083, 9200, 6333, 6334, 9090, 3000, 8000 (all bound to 127.0.0.1). |
+
+- **Linux only:** OpenSearch needs `sudo sysctl -w vm.max_map_count=262144`.
+- **Windows:** use WSL2 and run everything inside it.
+
+### 2. Clone and install the Python environment
 
 ```bash
-make up        # postgres, kafka (KRaft), schema registry, debezium, opensearch, qdrant, prometheus, grafana
-make seed      # load the HERB dataset: ~38.6k rows, 6 tenants (downloads it on first run)
-make topics    # expect cdc.public.documents
-make indexer   # Kafka -> OpenSearch + Qdrant; first run backfills ~40k chunks (~100s), then stays live
-make smoke     # (another terminal) insert/update/delete a row; verify Kafka and both indexes
+git clone https://github.com/Vatsal565/CDC-Hybrid-Rag.git
+cd CDC-Hybrid-Rag
+python3 -m venv .venv              # or: python3.13 -m venv .venv
+source .venv/bin/activate          # do this in every new terminal
+pip install -e '.[dev]'
 ```
 
-Then browse the vectors at http://localhost:6333/dashboard and the BM25 index at http://localhost:9200/chunks/_search?q=text.exact:CUST-0001 (4 hits; plain `?q=CUST-0001` matches ~1,100, because the standard analyzer splits the id into `cust` and `0001`).
+### 3. Start the infrastructure
 
-The Python commands (`make seed`, `make indexer`, `make smoke`) need the dev environment (see below) activated. HERB is CC BY-NC 4.0 and is downloaded into `data/` (gitignored), never committed; see [docs/dataset.md](docs/dataset.md).
+```bash
+make up
+```
 
-| Service | URL |
+- **What it does:** creates `.env` from `.env.example`, builds the Kafka Connect image with Debezium, starts Postgres, Kafka, Schema Registry, Kafka Connect, OpenSearch, Qdrant, Prometheus and Grafana, creates the Kafka topics, and registers the Debezium connector.
+- **How long:** the first run downloads images and takes a few minutes. It ends with `registered connector: postgres-documents`.
+
+Check that everything is up:
+
+```bash
+docker compose -f docker/docker-compose.yml --env-file .env ps   # all running; most say (healthy)
+curl -s http://localhost:8083/connectors/postgres-documents/status   # connector and task RUNNING
+```
+
+### 4. Load the data
+
+```bash
+make seed
+```
+
+- Downloads the HERB dataset from Hugging Face into `data/herb/` (first run only).
+- Loads 38,570 rows across 6 tenants into Postgres. Debezium streams every row into Kafka as it is inserted.
+- Safe to re-run: existing rows are skipped.
+- HERB is CC BY-NC 4.0 and stays out of git. If the download asks for a login, run `hf auth login` first.
+
+### 5. Start the three services, each in its own terminal
+
+Every terminal first needs `cd CDC-Hybrid-Rag && source .venv/bin/activate`.
+
+```bash
+make indexer   # terminal 1: Kafka -> OpenSearch + Qdrant
+make canary    # terminal 2: health-check row, updated every 10 s
+make api       # terminal 3: query API on http://127.0.0.1:8000
+```
+
+- **Indexer:** the first run downloads the embedding model (bge-small, ~130 MB) and backfills all 40,674 chunks. That takes about 100 s on Apple Silicon (GPU) and several minutes on CPU. It is caught up when its log shows `max commit->indexed lag` under ~1 s.
+- **API:** answers only while the canary is fresh in both indexes, so start it after the indexer has caught up and the canary is running.
+- **Stopping:** Ctrl-C stops any of them cleanly.
+
+### 6. Check that it works
+
+In a fourth terminal (venv activated):
+
+```bash
+curl -s http://127.0.0.1:8000/healthz       # {"serving":true, ...}
+make smoke                                  # insert/update/delete a row; checks Kafka and both indexes
+make test                                   # 201 unit and live tests
+make search-check                           # exact ids and paraphrases through the API, every mode
+make leakage ARGS=--read-only               # tenant/ACL leakage sweep, judged by Postgres (no writes)
+```
+
+- **Expected:** everything prints PASS.
+- **Known exception:** `search-check` currently fails its paraphrase bar (3/6 with bge-small). See [the bake-off](docs/embedding_bakeoff.md).
+
+Heavier checks (ask before running these on a shared stack):
+
+| Command | What it does | Side effects |
+|---|---|---|
+| `make reliability` | DLT, retries and outages, on throwaway topics and indexes | Briefly stops Qdrant and OpenSearch |
+| `make leakage` | Full leakage suite | Writes test rows (then deletes them) and stops Qdrant, then OpenSearch |
+
+### 7. Try a search
+
+Get a token for a HERB employee: `--list` shows examples, and tokens last 15 minutes by default (`--ttl` up to 3600).
+
+```bash
+python scripts/mint_token.py --list
+TOKEN=$(python scripts/mint_token.py eid_9b023657)    # tenant slack, teams ActionGenie + SearchFlow
+curl -s -X POST http://127.0.0.1:8000/search \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"query": "ActionGenie PR 2796 collaborative alert management", "mode": "hybrid", "k": 5}'
+```
+
+- **Modes:** `hybrid` (default), `bm25` or `vector`. Optional `since`/`until` filter on `updated_at`, e.g. `"since": "2024-01-01T00:00:00Z"`.
+- **In the browser:** http://127.0.0.1:8000/docs, then **Authorize** and paste the token only, without `Bearer`.
+
+Live permission change: open Postgres with `docker compose -f docker/docker-compose.yml --env-file .env exec postgres psql -U app -d appdb` (or pgAdmin: localhost:5433, user/password `app`), then run
+
+```sql
+UPDATE documents SET acl_principals = '{group:SummarizeForce}' WHERE id = 7;
+```
+
+Search again:
+- `eid_9b023657` no longer sees doc 7.
+- `eid_136119e9`, who is on SummarizeForce, does.
+
+Undo it with `'{group:ActionGenie}'`.
+
+## Everyday use
+
+| Situation | Commands |
 |---|---|
-| Postgres | localhost:5433 (app/app, db `appdb`; host port set by `POSTGRES_HOST_PORT`) |
-| Kafka | 127.0.0.1:9092 |
+| After a reboot | `make up`, then `make indexer`, `make canary`, `make api`. Data lives in Docker volumes, so no `make seed` and no backfill: the indexer resumes from its last offset. |
+| Stop the stack, keep the data | Ctrl-C the three services, then `make down` |
+| Inspect parked (failed) events | `make dlt-list` |
+| Replay parked events after fixing the cause | `make dlt-replay` |
+| Rebuild the indexes from the Kafka topic | **Destructive.** Stop the indexer, run `make reindex`, then `make indexer` (~100 s) |
+| Start completely over | **Wipes all data.** `make reset`, then steps 3-5 again |
+| Follow container logs | `make logs` |
+| Lint | `make lint` |
+
+## Troubleshooting
+
+- **`/search` answers 503 "index behind" or "no canary row"**
+  - The indexer or the canary isn't running, or it's still catching up.
+  - `curl -s http://127.0.0.1:8000/healthz` shows the canary's age in each store.
+- **`make api` says "refusing to start"**
+  - It needs the indexes to exist: run `make indexer` first.
+  - It also needs `AUTH_DEV_MODE=1`, which `make api` sets.
+- **401 "invalid token"**
+  - Tokens expire after 15 minutes (`--ttl` raises it, up to 1 h): mint a new one.
+  - Tokens are signed with `.auth-dev-secret`, created on first use and gitignored. A token minted from another clone won't work here.
+- **`make up` fails waiting for Kafka Connect**
+  - Run `docker compose -f docker/docker-compose.yml --env-file .env ps -a` to see which container exited.
+  - Usually the cause is too little Docker memory.
+- **Port already in use (e.g. a local Postgres on 5432)**
+  - Postgres already uses 5433 for this reason. To change a port, edit `.env`.
+  - Also export the matching variable for the Python services. They read environment variables, not `.env`: `set -a; source .env; set +a`.
+- **The indexer refuses to start**
+  - Its message names the fix: `make reindex` for index problems, `make reset` if the database was rebuilt.
+- **Grafana and Prometheus are empty**
+  - Dashboards and metrics come in Phase 5.
+
+## Services
+
+| Service | Address |
+|---|---|
+| Query API | http://127.0.0.1:8000 (`/docs`, `/healthz`, `/metrics`) |
+| Postgres | localhost:5433 (app/app, db `appdb`; host port from `POSTGRES_HOST_PORT`) |
+| Kafka | 127.0.0.1:9092 (topics `cdc.public.documents`, `cdc.public.documents.dlt`) |
 | Schema Registry | http://localhost:8081 |
 | Kafka Connect | http://localhost:8083 |
-| OpenSearch | http://localhost:9200 |
-| Qdrant | http://localhost:6333 |
+| OpenSearch | http://localhost:9200 (e.g. http://localhost:9200/chunks/_count) |
+| Qdrant | http://localhost:6333/dashboard |
 | Prometheus | http://localhost:9090 |
 | Grafana | http://localhost:3000 (admin/admin) |
+
+All ports bind to 127.0.0.1 only: none of the infrastructure has authentication enabled.
 
 ## Layout
 
 ```
 docker/     compose, Debezium connector image + config, Prometheus/Grafana provisioning
-db/         source schema
-services/   indexer, dlt_replayer, query_api (Phase 1+)
-common/     shared config
-eval/       recall / freshness / leakage evaluation (Phase 6)
-tests/
+db/         source schema (documents table, CHECK constraints, replica identity)
+services/   indexer (CDC -> both indexes), dlt_replayer, canary, query_api (/search)
+common/     config, auth (JWT -> caller), the one tenant/ACL filter, canary constants
+eval/       HERB caller directory, leakage suite, search check queries, embedding bake-off
+scripts/    HERB loader, smoke test, replay/reliability checks, token minting, benchmarks
+tests/      unit tests (run in CI) and live tests (skip when the stack is down)
 ```
-
-Dev setup: `python -m venv .venv && source .venv/bin/activate && pip install -e '.[dev]'`
