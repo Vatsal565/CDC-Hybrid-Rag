@@ -72,16 +72,17 @@ def rrf(results: dict[str, list[Hit]], k: int) -> list[Candidate]:
 
 
 class QueryEmbedder:
-    """Embeds one query with the model's query instruction. One at a time: the model isn't
-    shared safely across threads, and a query takes a few milliseconds."""
+    """Embeds one query with `embed` (the model's query mode: its prompt or instruction is
+    applied there). One at a time: the model isn't shared safely across threads, and a query
+    takes a few milliseconds."""
 
-    def __init__(self, embed: Callable[[list[str]], list[list[float]]], instruction: str):
-        self.embed, self.instruction = embed, instruction
+    def __init__(self, embed: Callable[[list[str]], list[list[float]]]):
+        self.embed = embed
         self.lock = threading.Lock()
 
     def __call__(self, query: str) -> list[float]:
         with self.lock:
-            return self.embed([self.instruction + query])[0]
+            return self.embed([query])[0]
 
 
 class Retriever:

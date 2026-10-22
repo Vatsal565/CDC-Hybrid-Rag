@@ -13,7 +13,7 @@ Builds the platform in `project_idea.md` / `architecture.md`, using `umangaggarw
 | Serialization | Avro + Confluent Schema Registry | Schema evolution, as specified |
 | BM25 | OpenSearch | Same as reference; native filters, external versioning |
 | Vector DB | Qdrant | Same as reference; payload filtering |
-| Embeddings | `BAAI/bge-small-en-v1.5` locally (swappable) | Free, fast, no API dependency in tests |
+| Embeddings | `google/embeddinggemma-300m` locally (swappable; was bge-small until 2026-10-22) | Free, fast, no API dependency in tests |
 | Reranker | `BAAI/bge-reranker-base` cross-encoder | Local, swappable |
 | LLM | Claude via Anthropic API | Grounded answer with citations |
 | Observability | Prometheus + Grafana, structured JSON logs | As specified |
@@ -160,6 +160,6 @@ Each phase ends in something runnable and a check we can both verify.
 ## 6. Open questions (need your call)
 
 1. ~~Dataset: synthetic generated, or a real dataset (e.g. support tickets / wiki / product docs)?~~ Decided: HERB, with CQADupStack to cross-check recall (see `dataset.md`).
-2. ~~Embeddings/reranker local, or hosted APIs?~~ Decided for Phase 1: local bge-small-en-v1.5 as planned. **Bake-off done (2026-10-13, `docs/embedding_bakeoff.md`):** of 8 local models, EmbeddingGemma-300M is the best vector model on every measure (paraphrases 5/6 vs 3/6; HERB hit@10 0.84 vs 0.75, MRR 0.50 vs 0.46) at 8x the embedding cost; larger models (bge-large, mxbai-large, Qwen3-0.6B) were no better than bge-small. Equal-weight RRF caps the gain (hybrid with EmbeddingGemma scores below its vector search), so fusion weights need tuning with any switch. Switching means `make reindex`: your call.
+2. ~~Embeddings/reranker local, or hosted APIs?~~ Decided for Phase 1: local bge-small-en-v1.5 as planned. **Bake-off done (2026-10-13, `docs/embedding_bakeoff.md`):** of 8 local models, EmbeddingGemma-300M is the best vector model on every measure (paraphrases 5/6 vs 3/6; HERB hit@10 0.84 vs 0.75, MRR 0.50 vs 0.46) at 8x the embedding cost; larger models (bge-large, mxbai-large, Qwen3-0.6B) were no better than bge-small. Equal-weight RRF caps the gain (hybrid with EmbeddingGemma scores below its vector search), so fusion weights need tuning with any switch. Switching means `make reindex`: your call. **Switched to EmbeddingGemma-300M (2026-10-22):** `Embedder` has document and query modes using the model's own prompts; reindexed to 768 dims; `make search-check` now passes (paraphrases vector 5/6, hybrid 5/6, exact ids 6/6) and `make leakage ARGS=--read-only` passes 14/14. Open: tune the RRF fusion weights (hybrid scored below vector alone on HERB in the bake-off).
 3. Is Python acceptable for all services, or do you want the indexer in Java/Go?
 4. Scope of ACL model: `tenant_id` + flat principal list (proposed), or role hierarchies / row-level groups?

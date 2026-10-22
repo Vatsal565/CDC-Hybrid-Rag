@@ -176,7 +176,7 @@ def build() -> FastAPI:
     retriever = Retriever(
         keyword,
         vector,
-        QueryEmbedder(embedder.embed, settings.query_instruction),
+        QueryEmbedder(embedder.embed_queries),
         settings.retrieve_top_n,
         settings.rrf_k,
         settings.bm25_min_ratio,

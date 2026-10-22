@@ -66,6 +66,7 @@ make seed
 - Loads 38,570 rows across 6 tenants into Postgres. Debezium streams every row into Kafka as it is inserted.
 - Safe to re-run: existing rows are skipped.
 - HERB is CC BY-NC 4.0 and stays out of git. If the download asks for a login, run `hf auth login` first.
+- **Embedding model:** `google/embeddinggemma-300m` is gated. Accept the license at https://huggingface.co/google/embeddinggemma-300m with your Hugging Face account and run `hf auth login` before the first `make indexer`.
 
 ### 5. Start the three services, each in its own terminal
 
@@ -77,7 +78,7 @@ make canary    # terminal 2: health-check row, updated every 10 s
 make api       # terminal 3: query API on http://127.0.0.1:8000
 ```
 
-- **Indexer:** the first run downloads the embedding model (bge-small, ~130 MB) and backfills all 40,674 chunks. That takes about 100 s on Apple Silicon (GPU) and several minutes on CPU. It is caught up when its log shows `max commit->indexed lag` under ~1 s.
+- **Indexer:** the first run downloads the embedding model (EmbeddingGemma-300M, ~1.2 GB) and backfills all 40,674 chunks. That takes roughly 20-50 minutes on Apple Silicon (GPU), longer on CPU, and it needs memory: if the Mac swaps, the indexer's Kafka session can time out and stall (restart it; it resumes), so lower `EMBED_BATCH_SIZE` and close heavy apps. It is caught up when its log shows `max commit->indexed lag` under ~1 s.
 - **API:** answers only while the canary is fresh in both indexes, so start it after the indexer has caught up and the canary is running.
 - **Stopping:** Ctrl-C stops any of them cleanly.
 
@@ -94,7 +95,8 @@ make leakage ARGS=--read-only               # tenant/ACL leakage sweep, judged b
 ```
 
 - **Expected:** everything prints PASS.
-- **Known exception:** `search-check` currently fails its paraphrase bar (3/6 with bge-small). See [the bake-off](docs/embedding_bakeoff.md).
+- **Embedding model:** `search-check` passes with EmbeddingGemma (paraphrases 5/6; bge-small managed 3/6). See [the bake-off](docs/embedding_bakeoff.md).
+- **Env vars:** the Python services read environment variables, not `.env`. Run `set -a; source .env; set +a` in each terminal, or the services fall back to the defaults (bge-small).
 
 Heavier checks (ask before running these on a shared stack):
 

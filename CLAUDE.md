@@ -48,7 +48,7 @@ Compose commands outside make: `docker compose -f docker/docker-compose.yml --en
 | Schema Registry | `localhost:8081` | BACKWARD compatibility |
 | Kafka Connect | `localhost:8083` | connector `postgres-documents`, slot `cdc_hybrid_rag` |
 | OpenSearch | `localhost:9200` | security plugin disabled; indexes `chunks` (BM25, `text.exact`/`title.exact` keep ids like `CUST-0001` whole) and `doc_versions` |
-| Qdrant | `localhost:6333` | v1.19 (keep within one minor of `qdrant-client`); collection `chunks`, 384-dim cosine; dashboard at `/dashboard` |
+| Qdrant | `localhost:6333` | v1.19 (keep within one minor of `qdrant-client`); collection `chunks`, 768-dim cosine (EmbeddingGemma); dashboard at `/dashboard` |
 | Prometheus / Grafana | `localhost:9090` / `localhost:3000` | Grafana `admin`/`admin` |
 
 All ports bind to `127.0.0.1` only: none of these services has authentication enabled. CDC topic: `cdc.public.documents`. DLT: `cdc.public.documents.dlt`. Python services run on the host, not in compose: query API (and its `/metrics`) on 8000, indexer metrics on 8001 (Phase 5).
@@ -58,7 +58,7 @@ All ports bind to `127.0.0.1` only: none of these services has authentication en
 - `docker/`: compose, Kafka Connect image, connector config, Prometheus/Grafana provisioning
 - `db/schema.sql`: source table `documents`; runs automatically on a fresh `pgdata` volume, and `make migrate` re-applies it. Keep every statement idempotent (`IF NOT EXISTS`).
 - `data/herb/`: downloaded HERB dataset (gitignored, CC BY-NC 4.0). Rows have `source_type` and `source_id = <Product>/<artifact id>`, matching HERB question citations.
-- `services/indexer`: `worker.py` (wiring: clients, decoder, signals) -> `loop.py` (consume/apply/commit; pause-and-retry on outages; isolate and park bad events) -> `processor.py` (version-guarded batch logic, plan decisions #2-#4) -> `stores.py` (OpenSearch/Qdrant/doc_versions). `failures.py` classifies errors (systemic/poison/fatal), `dlt.py` parks events (`Parker`) and hides their docs (`Hider`), `errors.py` holds exception types, `events.py` parses Debezium envelopes, `chunking.py` splits bodies (200 words, 40 overlap), `embedder.py` wraps bge-small on MPS, `indexes.py` defines and checks mappings.
+- `services/indexer`: `worker.py` (wiring: clients, decoder, signals) -> `loop.py` (consume/apply/commit; pause-and-retry on outages; isolate and park bad events) -> `processor.py` (version-guarded batch logic, plan decisions #2-#4) -> `stores.py` (OpenSearch/Qdrant/doc_versions). `failures.py` classifies errors (systemic/poison/fatal), `dlt.py` parks events (`Parker`) and hides their docs (`Hider`), `errors.py` holds exception types, `events.py` parses Debezium envelopes, `chunking.py` splits bodies (200 words, 40 overlap), `embedder.py` wraps the embedding model on MPS (`embed` for documents, `embed_queries` for queries; uses the model's own prompts when it has them), `indexes.py` defines and checks mappings.
 - `services/dlt_replayer`: lists and replays parked events (never writes to the stores)
 - `services/query_api`: `app.py` (FastAPI: auth dependency, strict request/response models, `build()` wiring and startup refusals) -> `search.py` (gate, filter, retrieve, Postgres re-check, ranks) -> `retrieval.py` (parallel BM25 + vector, BM25 score cut, RRF; no client imports) -> `stores.py` (OpenSearch/Qdrant reads, field checks, canary probes). `recheck.py` (Postgres visibility, read-only pool), `health.py` (indexer-health gate).
 - `services/canary`: writes the canary row every `CANARY_INTERVAL_S`
@@ -116,6 +116,7 @@ From `docs/implementation_plan.md` section 3:
 - Broker auto-create is on: consuming a topic that doesn't exist yet creates it with 1 partition.
 - `/search` answering 503 `index behind: canary age ...` means the canary or the indexer isn't running (or a store is down); `curl localhost:8000/healthz` shows the ages. The API refuses to start without `AUTH_DEV_MODE=1` (`make api` sets it) or if `tenant_id`/`acl` aren't keyword fields.
 - The dev signing secret is generated once into `.auth-dev-secret` (gitignored); tokens from `mint_token.py` work only against an API reading the same file (or the same `AUTH_SECRET`).
+- Python services read environment variables, not `.env`: run `set -a; source .env; set +a` first (otherwise they use the bge-small defaults, and `make reindex` would recreate Qdrant at 384 dims). Changing `EMBEDDING_MODEL` needs `make reindex`. The model is gated on Hugging Face. On a Mac short of memory, the indexer can stall after a Kafka session timeout: lower `EMBED_BATCH_SIZE` and restart it.
 - Never stop or reconfigure the native PostgreSQL 18 (`/Library/PostgreSQL/18`) without asking.
 - Homebrew Python re-execs as `.../Python.app/.../Python`, so `pgrep -f 'python -m services.indexer'` (lowercase) finds nothing; use `pgrep -f services.indexer`.
 - The indexer's consumer group is `indexer`; check lag with `kafka-consumer-groups --describe --group indexer` (see stack-doctor). Its log line `max commit->indexed lag` is huge during a backfill (old commits) and should be under ~1s when live.

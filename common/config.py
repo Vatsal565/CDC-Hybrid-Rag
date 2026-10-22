@@ -33,7 +33,8 @@ class Settings:
     rrf_k: int = int(os.getenv("RRF_K", "60"))
     # Hybrid ignores BM25 hits scoring under this share of the best one (see retrieval.py).
     bm25_min_ratio: float = float(os.getenv("BM25_MIN_RATIO", "0.5"))
-    # bge-small embeds queries with this instruction; passages are embedded without it.
+    # Models without built-in prompts (bge) embed queries behind this instruction; passages
+    # are embedded without it. Models with query/document prompts (EmbeddingGemma) ignore it.
     query_instruction: str = os.getenv(
         "QUERY_INSTRUCTION", "Represent this sentence for searching relevant passages: "
     )

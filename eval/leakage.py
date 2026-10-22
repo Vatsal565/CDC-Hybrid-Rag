@@ -126,7 +126,7 @@ class Direct:
             VectorIndex(
                 QdrantClient(url=settings.qdrant_url, timeout=10), settings.qdrant_collection
             ),
-            QueryEmbedder(Embedder().embed, settings.query_instruction),
+            QueryEmbedder(Embedder().embed_queries),
             settings.retrieve_top_n,
             settings.rrf_k,
             settings.bm25_min_ratio,

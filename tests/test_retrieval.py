@@ -100,11 +100,11 @@ def test_unknown_mode_is_rejected():
         r.search("q", FLT, "keyword")
 
 
-def test_query_embedder_prepends_the_instruction():
+def test_query_embedder_embeds_one_query_through_the_query_mode():
     seen = []
-    embed = QueryEmbedder(lambda texts: seen.extend(texts) or [[1.0]], "Represent: ")
+    embed = QueryEmbedder(lambda texts: seen.extend(texts) or [[1.0]])
     assert embed("alerts") == [1.0]
-    assert seen == ["Represent: alerts"]
+    assert seen == ["alerts"]
 
 
 def test_hybrid_ignores_weak_bm25_hits_but_bm25_mode_keeps_them():
