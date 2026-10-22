@@ -1,6 +1,16 @@
 import os
 from dataclasses import dataclass
 
+# Best first, across providers (tested with real grounded questions, 2026-10-22: see
+# docs/implementation_plan.md Phase 4). Models whose key isn't set are skipped.
+DEFAULT_LLM_MODELS = (
+    "anthropic/claude-sonnet-5-5,"
+    "groq/openai/gpt-oss-120b,"
+    "gemini/gemini-3.8-flash,"
+    "groq/qwen/qwen3.8-27b,"
+    "gemini/gemini-2.5-flash"
+)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -19,6 +29,19 @@ class Settings:
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
     embed_batch_size: int = int(os.getenv("EMBED_BATCH_SIZE", "64"))
     reranker_model: str = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-base")
+    # /answer (plan Phase 4): rerank the top RERANK_POOL fused candidates, give the best
+    # ANSWER_CONTEXT_K to the LLM. RERANK_ENABLED=0 skips the cross-encoder (saves memory).
+    rerank_enabled: bool = os.getenv("RERANK_ENABLED", "1") == "1"
+    rerank_pool: int = int(os.getenv("RERANK_POOL", "20"))
+    answer_context_k: int = int(os.getenv("ANSWER_CONTEXT_K", "5"))
+    # Ordered LiteLLM model strings, best first; /answer falls back down the list. Provider
+    # keys are LiteLLM's own env vars (ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY).
+    llm_models: tuple[str, ...] = tuple(
+        m.strip() for m in os.getenv("LLM_MODELS", DEFAULT_LLM_MODELS).split(",") if m.strip()
+    )
+    llm_cooldown_s: float = float(os.getenv("LLM_COOLDOWN_S", "60"))  # skip a failed model
+    llm_timeout_s: float = float(os.getenv("LLM_TIMEOUT_S", "30"))
+    llm_max_tokens: int = int(os.getenv("LLM_MAX_TOKENS", "1024"))
     # Query API identity: HS256 dev tokens only (scripts/mint_token.py); the API refuses to
     # start without AUTH_DEV_MODE=1. An empty AUTH_SECRET means a random one kept in
     # .auth-dev-secret (gitignored), shared by the API and the token script.
