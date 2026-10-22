@@ -91,6 +91,8 @@ curl -s http://127.0.0.1:8000/healthz       # {"serving":true, ...}
 make smoke                                  # insert/update/delete a row; checks Kafka and both indexes
 make test                                   # 201 unit and live tests
 make search-check                           # exact ids and paraphrases through the API, every mode
+make answer-check                           # /answer with real models: citations map to rows the caller may see
+make llm-check                              # opt-in real calls to each configured model (spends free-tier quota)
 make leakage ARGS=--read-only               # tenant/ACL leakage sweep, judged by Postgres (no writes)
 ```
 
@@ -119,6 +121,41 @@ curl -s -X POST http://127.0.0.1:8000/search \
 
 - **Modes:** `hybrid` (default), `bm25` or `vector`. Optional `since`/`until` filter on `updated_at`, e.g. `"since": "2024-01-01T00:00:00Z"`.
 - **In the browser:** http://127.0.0.1:8000/docs, then **Authorize** and paste the token only, without `Bearer`.
+
+### 8. Ask a question (`/answer`)
+
+`POST /answer` retrieves with the same tenant/ACL-filtered hybrid search, reranks the top 20 with a cross-encoder, and has an LLM write an answer from the best 5 passages, citing them as `[1]`, `[2]`. Citations are checked server-side: numbers the model invents are removed, and an answer left with no valid citation is refused (`"status": "not_found"`).
+
+**Models and automatic fallback.** The LLM goes through [LiteLLM](https://docs.litellm.ai). `LLM_MODELS` in `.env` is an ordered list, best first. `/answer` uses the first model that works and moves down the list when one is rate limited, overloaded, timing out or failing, so a free tier running out of quota doesn't stop answers. You need a key for only one provider; models whose key is blank are skipped.
+
+| Order | Model | Provider | Key variable | Cost |
+|---|---|---|---|---|
+| 1 | `anthropic/claude-sonnet-5-5` | Anthropic | `ANTHROPIC_API_KEY` | Paid, optional |
+| 2 | `groq/openai/gpt-oss-120b` | Groq | `GROQ_API_KEY` ([get one](https://console.groq.com/keys)) | Free tier |
+| 3 | `gemini/gemini-3.8-flash` | Google AI Studio | `GEMINI_API_KEY` ([get one](https://aistudio.google.com/apikey)) | Free tier |
+| 4 | `groq/qwen/qwen3.8-27b` | Groq | `GROQ_API_KEY` | Free tier |
+| 5 | `gemini/gemini-2.5-flash` | Google AI Studio | `GEMINI_API_KEY` | Free tier |
+
+- **How the order was chosen:** by running real grounded HERB questions through each model (details in the plan, Phase 4). It is a small sample, so treat it as a sensible default, not a ranking. Providers alternate so one provider's outage or quota doesn't take out the whole list.
+- **Cooldown:** a model that fails is skipped for `LLM_COOLDOWN_S` (60 s) so the next requests don't wait out its timeout again. If all are cooling down they are tried anyway.
+- **Streaming** can switch models only before the first token; a failure after that ends the stream with an `error` event.
+- **Which model answered:** the response's `model` field (and the `context` event when streaming). Prometheus `llm_calls_total{model,outcome}` counts successes and failures per model.
+- **Names change:** providers retire models (Groq's `llama-3.3-70b-versatile` returned 404 for this account). Check what your key offers, e.g. `curl -s https://api.groq.com/openai/v1/models -H "Authorization: Bearer $GROQ_API_KEY"`, and edit `LLM_MODELS`. The Gemini Pro models returned 429 (no free quota) on the free tier, so they are not in the default list.
+- Any other [LiteLLM model string](https://docs.litellm.ai/docs/providers) works the same way. Put keys in `.env`, load it (`set -a; source .env; set +a`) and restart `make api`.
+
+> **Privacy:** `/answer` sends the retrieved passages to the provider. Free tiers may log or train on what they receive, so use them with non-sensitive data only (HERB is synthetic). For private data use a paid tier or a local model.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/answer \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"query": "What is ActionGenie PR 2796 about?"}'
+# add "stream": true for server-sent events: context, token..., done
+```
+
+- **Response:** `status` (`answered` or `not_found`), `answer`, `citations` (each with `n`, `chunk_id`, `doc_id`, `title`, `source_id`, ...) and `model`. With `"stream": true` the `done` event carries the checked answer and replaces the streamed text.
+- **Errors:** `429` when every model in the list is rate limited (retry later), `503` when no model could answer or no key is set (the message names the variables), or the search side is behind.
+- **Rendering:** show `answer` and the citation `snippet`/`title` as plain text (or markdown with remote images and links disabled). The server removes URLs that aren't in the retrieved passages, but passages are written by users, so treat them as untrusted.
+- **Memory:** the reranker is a second model in memory. If the Mac is short of RAM, set `RERANK_ENABLED=0` in `.env`; answers then use the fusion order.
 
 Live permission change: open Postgres with `docker compose -f docker/docker-compose.yml --env-file .env exec postgres psql -U app -d appdb` (or pgAdmin: localhost:5433, user/password `app`), then run
 
