@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer canary api dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage
+.PHONY: up down reset register migrate seed indexes reindex indexer canary api dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -50,5 +50,9 @@ reliability: ## Phase 2 check on throwaway topics/indexes; briefly STOPS Qdrant;
 	python scripts/reliability_check.py $(ARGS)
 search-check: ## Phase 3 done-when check against the running API: exact ids, paraphrases, hybrid
 	python scripts/search_check.py
+llm-check: ## real calls to every configured LLM provider (opt-in: spends free-tier quota; load keys first: set -a; source .env; set +a)
+	RUN_LIVE_LLM=1 pytest tests/test_llm_live.py -v -rs
+answer-check: ## Phase 4 check of the running API's /answer with real models (needs indexer, canary, api and a key)
+	python scripts/answer_check.py $(ARGS)
 leakage:   ## Phase 3 leakage suite (needs indexer, canary, api). Writes test rows and STOPS Qdrant/OpenSearch; ARGS=--read-only for sections 1-2
 	python -m eval.leakage $(ARGS)
