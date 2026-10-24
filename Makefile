@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer canary api dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check
+.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -32,6 +32,8 @@ canary:    ## update the canary row every 10s; the query API serves only while i
 	python -m services.canary
 api:       ## query API on 127.0.0.1:8000 with dev tokens (scripts/mint_token.py); needs indexer + canary
 	AUTH_DEV_MODE=1 python -m services.query_api
+ui:        ## demo console on http://127.0.0.1:8090 (needs make api); Live change writes demo rows, deleted on exit
+	python -m services.demo_ui
 dlt-list:  ## show events parked in the dead-letter topic
 	python -m services.dlt_replayer list
 dlt-replay: ## re-send pending parked events to the CDC topic (ARGS='--doc-id 7 --dry-run')

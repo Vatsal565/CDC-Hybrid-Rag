@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CDC Hybrid RAG · Console</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="masthead">
+  <div class="wrap">
+    <div class="dateline">
+      <span><span id="today"></span><span class="sep">·</span>Local console</span>
+      <span id="health" class="health" role="status">Checking the API…</span>
+    </div>
+    <h1 class="title">CDC Hybrid RAG</h1>
+    <p class="standfirst">Postgres changes reach a keyword index and a vector index within a second.
+      Every search is limited to what its reader may see, and every answer cites its sources.</p>
+    <nav class="sections" aria-label="Sections">
+      <a href="#ask" data-view="ask"><span class="num">I.</span> Ask</a>
+      <a href="#search" data-view="search"><span class="num">II.</span> Search</a>
+      <a href="#live" data-view="live"><span class="num">III.</span> Live change</a>
+      <a href="#system" data-view="system"><span class="num">IV.</span> System</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap layout">
+
+  <aside class="reader" aria-labelledby="reader-label">
+    <h2 class="label" id="reader-label">Reading as</h2>
+    <select id="reader" aria-labelledby="reader-label"></select>
+    <dl class="claims">
+      <dt>Tenant</dt><dd id="r-tenant">—</dd>
+      <dt>Groups</dt><dd id="r-groups">—</dd>
+      <dt>Principals</dt><dd id="r-principals" class="mono small">—</dd>
+    </dl>
+    <p class="aside-note">Identity comes only from the signed token this console mints for the reader.
+      Change the reader to see what someone else may see.</p>
+  </aside>
+
+  <main>
+
+    <!-- I. Ask -->
+    <section id="view-ask" class="view" hidden>
+      <header class="view-head">
+        <h2>Ask a question</h2>
+        <p class="lede">A language model writes the answer from at most five passages you are allowed to read,
+          chosen by hybrid search and a reranker. Each claim cites its passage; the server checks every citation
+          and refuses an answer that has none.</p>
+      </header>
+      <form id="ask-form" class="query" autocomplete="off">
+        <label for="ask-q" class="visually-hidden">Question</label>
+        <input id="ask-q" name="q" placeholder="What is ActionGenie PR 2796 about?" maxlength="1000">
+        <button type="submit">Ask</button>
+      </form>
+      <div class="suggest" id="ask-suggest"></div>
+
+      <article id="answer" class="answer" hidden aria-live="polite">
+        <p class="meta" id="answer-meta"></p>
+        <div class="answer-text" id="answer-text"></div>
+        <div id="answer-sources-block" hidden>
+          <h3 class="label">Sources</h3>
+          <ol class="sources" id="answer-sources"></ol>
+        </div>
+        <details class="context" id="answer-context-block" hidden>
+          <summary>The passages the model was given</summary>
+          <ol class="context-list" id="answer-context"></ol>
+        </details>
+      </article>
+    </section>
+
+    <!-- II. Search -->
+    <section id="view-search" class="view" hidden>
+      <header class="view-head">
+        <h2>One query, three retrievers</h2>
+        <p class="lede">The keyword index finds exact identifiers; the vector index finds meaning. Hybrid fuses
+          the two rankings with reciprocal rank fusion. Point at a result to find it in the other columns.</p>
+      </header>
+      <form id="search-form" class="query" autocomplete="off">
+        <label for="search-q" class="visually-hidden">Search</label>
+        <input id="search-q" name="q" placeholder="CUST-0054, a PR number, or a description in your own words" maxlength="1000">
+        <button type="submit">Search</button>
+      </form>
+      <div class="suggest" id="search-suggest"></div>
+
+      <div class="columns" id="columns" hidden>
+        <div class="col" data-mode="bm25">
+          <h3>Keyword <span class="col-sub">BM25 · OpenSearch</span></h3>
+          <p class="col-meta"></p><ol class="results"></ol>
+        </div>
+        <div class="col" data-mode="vector">
+          <h3>Meaning <span class="col-sub">EmbeddingGemma · Qdrant</span></h3>
+          <p class="col-meta"></p><ol class="results"></ol>
+        </div>
+        <div class="col" data-mode="hybrid">
+          <h3>Hybrid <span class="col-sub">Reciprocal rank fusion</span></h3>
+          <p class="col-meta"></p><ol class="results"></ol>
+        </div>
+      </div>
+      <p class="isolation" id="isolation" hidden></p>
+    </section>
+
+    <!-- III. Live change -->
+    <section id="view-live" class="view" hidden>
+      <header class="view-head">
+        <h2>Change a row, watch it arrive</h2>
+        <p class="lede">Write a note into Postgres as the current reader, then take their access away and give it
+          back. Each timing is measured on the running system, from the moment Postgres commits.</p>
+      </header>
+
+      <div class="live-grid">
+        <div class="live-controls">
+          <label class="label" for="note">Note</label>
+          <textarea id="note" rows="3" maxlength="2000">The on-call rota moves to Thursdays from next week.</textarea>
+          <div class="actions">
+            <button id="btn-insert" type="button">Commit to Postgres</button>
+            <button id="btn-revoke" type="button" class="secondary" disabled>Revoke access</button>
+            <button id="btn-restore" type="button" class="secondary" disabled>Restore access</button>
+            <button id="btn-delete" type="button" class="secondary" disabled>Delete</button>
+          </div>
+          <p class="doc-line" id="live-doc"></p>
+        </div>
+        <aside class="margin-note">
+          <h3 class="label">Three layers</h3>
+          <ol>
+            <li><strong>Postgres re-check.</strong> Every result is checked against the row before it leaves the API,
+              so a revocation applies to the very next search.</li>
+            <li><strong>The indexes.</strong> Debezium and the indexer carry the change into both stores,
+              where the tenant and ACL filters run inside each search.</li>
+            <li><strong>The health gate.</strong> If the pipeline stalls, the canary row ages past 30 seconds
+              and the API refuses to serve at all.</li>
+          </ol>
+        </aside>
+      </div>
+      <div id="live-log" class="live-log"></div>
+    </section>
+
+    <!-- IV. System -->
+    <section id="view-system" class="view" hidden>
+      <header class="view-head">
+        <h2>The pipeline, as it runs</h2>
+        <p class="lede">Read from each component every few seconds.</p>
+      </header>
+      <ol class="pipeline" id="pipeline"></ol>
+      <div class="ledgers">
+        <table class="ledger" id="freshness"></table>
+        <table class="ledger" id="models"></table>
+      </div>
+      <table class="ledger wide" id="traffic"></table>
+    </section>
+
+  </main>
+</div>
+
+<footer class="colophon">
+  <div class="wrap">
+    Development console on 127.0.0.1. It calls the query API on port 8000 like any client, with dev tokens it
+    mints for employees of the Salesforce HERB dataset (CC BY-NC 4.0). Not for deployment.
+  </div>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

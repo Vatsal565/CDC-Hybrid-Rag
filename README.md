@@ -169,6 +169,25 @@ Search again:
 
 Undo it with `'{group:ActionGenie}'`.
 
+### 9. The demo console
+
+```bash
+make ui        # terminal 4 (after make api), then open http://127.0.0.1:8090
+```
+
+One local page that shows the whole system working, reading as any of 19 HERB employees across the 6 organizations:
+
+| Section | What it shows |
+|---|---|
+| I. Ask | A streamed answer with numbered citations, its sources, and the five passages the model was given |
+| II. Search | The same query through BM25, vectors and hybrid side by side. Pointing at a result highlights it in the other columns. A reader from another organization runs the same query to show that no results are shared |
+| III. Live change | Writes a note into Postgres, then revokes, restores and deletes the reader's access, timing each step in Postgres, the API and both indexes |
+| IV. System | Every pipeline stage with live figures: rows, connector state, Kafka events and indexer lag, DLT, chunk counts, canary ages, models and request counts |
+
+- **How it works:** the console server mints the reader's dev token and calls the API like any other client. The browser never holds a token.
+- **Deep links:** `http://127.0.0.1:8090/#search?q=CUST-0047` and `#ask?q=...&as=eid_9b023657` open a section and run it.
+- **Demo rows:** Live change writes rows with `source_type = 'demo-ui'`. They're deleted when the console stops and again when it starts.
+
 ## Everyday use
 
 | Situation | Commands |
