@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check
+.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check recall
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -58,3 +58,5 @@ answer-check: ## Phase 4 check of the running API's /answer with real models (ne
 	python scripts/answer_check.py $(ARGS)
 leakage:   ## Phase 3 leakage suite (needs indexer, canary, api). Writes test rows and STOPS Qdrant/OpenSearch; ARGS=--read-only for sections 1-2
 	python -m eval.leakage $(ARGS)
+recall:    ## recall of the running API on all HERB answerable questions (needs indexer, canary, api); ARGS='--push --limit 5'
+	python -m eval.recall $(ARGS)

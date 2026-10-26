@@ -9,7 +9,7 @@ Pass: bm25 and hybrid find every exact id; vector and hybrid find at least 5 of 
 paraphrases. This shows the behaviour on a handful of queries; recall@k over HERB's own
 questions is Phase 6.
 
-Usage: python scripts/search_check.py [--api http://127.0.0.1:8000] [-k 10]
+Usage: python scripts/search_check.py [--api http://127.0.0.1:8000] [-k 10] [--push]
 """
 
 import argparse
@@ -73,6 +73,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--api", default="http://127.0.0.1:8000")
     parser.add_argument("-k", type=int, default=10)
+    parser.add_argument(
+        "--push",
+        action="store_true",
+        help="send the hit rates to the Pushgateway (Grafana's recall panel; make observe-up)",
+    )
     args = parser.parse_args()
 
     cases = json.loads((ROOT / "eval" / "search_check.json").read_text())
@@ -97,6 +102,17 @@ def main() -> int:
             )
 
     n_exact, n_para = len(cases["exact_id"]), len(cases["paraphrase"])
+    if args.push:
+        from eval.publish import push_recall
+
+        total = n_exact + n_para
+        hits = {m: sum(found[kind][m] for kind in found) / total for m in MODES}
+        try:
+            push_recall("search_check", {(m, args.k): hits[m] for m in MODES}, total)
+        except OSError as exc:
+            print(f"\ncould not push to the Pushgateway ({type(exc).__name__}): is it running?")
+        else:
+            print(f"\npushed hit rate at k={args.k} for {total} queries to the Pushgateway")
     checks = [
         (found["exact_id"]["bm25"] == n_exact, "bm25 finds every exact id"),
         (found["exact_id"]["hybrid"] == n_exact, "hybrid finds every exact id"),
