@@ -15,6 +15,7 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 from opensearchpy import OpenSearch
+from prometheus_client import start_http_server
 from qdrant_client import QdrantClient
 
 from common.config import settings
@@ -30,9 +31,11 @@ from services.indexer.indexes import (
     protect_from_auto_create,
 )
 from services.indexer.loop import Indexer
+from services.indexer.metrics import PAUSED
 from services.indexer.offsets import behind_retention
 from services.indexer.processor import BatchProcessor
 from services.indexer.stores import OpenSearchChunks, OpenSearchVersions, QdrantChunks
+from services.indexer.telemetry import DltBacklog, Telemetry
 
 log = logging.getLogger("indexer")
 
@@ -186,6 +189,9 @@ def run() -> None:
             "message.max.bytes": DLT_MAX_BYTES,
         }
     )
+    backlog = DltBacklog(
+        settings.kafka_bootstrap, settings.dlt_topic, settings.dlt_replayer_group_id
+    )
     indexer = Indexer(
         consumer,
         Decoder(settings.schema_registry_url),
@@ -197,12 +203,20 @@ def run() -> None:
         ),
         stopping=lambda: stopping,
         check=assignment.check,
+        telemetry=Telemetry(backlog),
     )
+    PAUSED.set_function(indexer.paused_for)
+    if settings.indexer_metrics_port:
+        # Loopback only, like every other port here; Prometheus (in Docker) reaches it through
+        # host.docker.internal. Counts and timings only, never row content.
+        start_http_server(settings.indexer_metrics_port, addr="127.0.0.1")
+        log.info("metrics on 127.0.0.1:%d/metrics", settings.indexer_metrics_port)
     log.info("consuming %s as group %s", settings.cdc_topic, settings.indexer_group_id)
     try:
         indexer.run()
     finally:
         consumer.close()
+        backlog.close()
         t = indexer.totals
         log.info(
             "stopped: %d messages, %d applied, %d chunks, %d parked, %d retries",

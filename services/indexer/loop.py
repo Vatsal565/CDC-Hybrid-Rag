@@ -26,6 +26,7 @@ from services.indexer.dlt import Parked
 from services.indexer.errors import UnexplainedFailure
 from services.indexer.events import BadEvent
 from services.indexer.failures import Failure, classify, describe, unexplained
+from services.indexer.metrics import BATCH_SECONDS, CHUNKS, DELETES, EVENTS, FRESHNESS, RETRIES
 from services.indexer.offsets import next_offsets, owned
 from services.indexer.processor import BatchResult
 
@@ -63,6 +64,7 @@ class Indexer:
         clock: Callable[[], float] = time.monotonic,
         stopping: Callable[[], bool] = lambda: False,
         check: Callable[[], None] = lambda: None,
+        telemetry=None,
     ):
         """Without a parker, a POISON failure stops the indexer (Phase 1 behaviour)."""
         self.consumer, self.decode = consumer, decode
@@ -70,6 +72,8 @@ class Indexer:
         self.max_batch, self.retry_cap_s = max_batch, retry_cap_s
         self.unexplained_retries, self.commit_retries = unexplained_retries, commit_retries
         self.make_tp, self.clock, self.stopping, self.check = make_tp, clock, stopping, check
+        self.telemetry = telemetry  # telemetry.Telemetry: lag and DLT backlog gauges
+        self._paused_at = 0.0
         self.buffer: list = []
         self.positions: dict[tuple[str, int], int] = {}  # next offset this instance committed
         self.paused = False
@@ -161,10 +165,12 @@ class Indexer:
             total.deleted += r.deleted
             total.chunks += r.chunks
             total.max_lag_ms = max(total.max_lag_ms, r.max_lag_ms)
+            total.lags_ms.extend(r.lags_ms)
         return total
 
     def _backoff(self, exc: BaseException, attempt: int, what: str) -> None:
         self.totals.retries += 1
+        RETRIES.inc()
         delay = min(self.retry_cap_s, 0.5 * 2 ** (attempt - 1))
         log.warning(
             "paused%s: %s (attempt %d); retrying in %.1fs", what, describe(exc), attempt, delay
@@ -174,6 +180,7 @@ class Indexer:
     def step(self) -> bool:
         """Process one batch. Returns True if it was applied (or parked) and committed."""
         batch = owned(self.next_batch(), self.assigned())
+        self.tick()
         self.check()  # after fetching: on_assign runs inside poll and may have flagged a problem
         if not batch:
             return False
@@ -203,6 +210,13 @@ class Indexer:
         self.totals.applied += result.applied
         self.totals.chunks += result.chunks
         self.totals.parked += result.parked
+        BATCH_SECONDS.observe(time.perf_counter() - started)
+        EVENTS.labels("applied").inc(result.applied)
+        EVENTS.labels("skipped").inc(result.skipped)
+        DELETES.inc(result.deleted)
+        CHUNKS.inc(result.chunks)
+        for lag_ms in result.lags_ms:
+            FRESHNESS.observe(lag_ms / 1000)
         log.info(
             "batch: %d messages, %d applied (%d deletes), %d skipped, %d parked, %d chunks "
             "in %.0f ms; max commit->indexed lag %.1fs",
@@ -247,13 +261,24 @@ class Indexer:
         """Back off without leaving the consumer group: keep the assigned partitions paused and
         keep polling. Re-pause every round, so partitions assigned during the wait stop too;
         anything they returned before that is buffered."""
+        if not self.paused:
+            self._paused_at = self.clock()
         self.paused = True
         deadline = self.clock() + seconds
         while self.clock() < deadline and not self.stopping():
+            self.tick()
             self.consumer.pause(list(self.consumer.assignment()))
             msg = self.consumer.poll(min(0.2, max(0.0, deadline - self.clock())))
             if msg is not None and not msg.error():
                 self.buffer.append(msg)
+
+    def paused_for(self) -> float:
+        """Seconds the indexer has been paused by an outage (0 when it is running)."""
+        return self.clock() - self._paused_at if self.paused else 0.0
+
+    def tick(self) -> None:
+        if self.telemetry is not None:
+            self.telemetry.tick(self)
 
     def resume(self) -> None:
         if self.paused:

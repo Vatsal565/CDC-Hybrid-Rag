@@ -65,6 +65,10 @@ class Settings:
     # CANARY_INTERVAL_S) is older than REVOCATION_SLA_S in either store.
     canary_interval_s: float = float(os.getenv("CANARY_INTERVAL_S", "10"))
     revocation_sla_s: float = float(os.getenv("REVOCATION_SLA_S", "30"))
+    # Phase 5: the indexer serves /metrics on this port (0 turns it off); Prometheus scrapes it.
+    # Recall numbers from the evaluation go to the Pushgateway (empty: don't push).
+    indexer_metrics_port: int = int(os.getenv("INDEXER_METRICS_PORT", "8001"))
+    pushgateway_url: str = os.getenv("PUSHGATEWAY_URL", "http://localhost:9091")
 
 
 settings = Settings()

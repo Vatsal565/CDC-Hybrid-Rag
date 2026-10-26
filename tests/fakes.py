@@ -47,6 +47,9 @@ class FakeConsumer:
         self.paused: set[int] = set()
         self.commits: list[list] = []
         self.on_poll = None  # hook: runs on every poll, e.g. to rebalance during a pause
+        self.high = 0  # the partitions' end offset, for lag
+        self.committed_offset = -1001  # what the group has committed (-1001: nothing)
+        self.watermark_error = None
 
     def assignment(self):
         return list(self.parts)
@@ -77,6 +80,14 @@ class FakeConsumer:
 
     def commit(self, offsets, asynchronous):
         self.commits.append(sorted(offsets))
+
+    def get_watermark_offsets(self, tp, timeout=None, cached=False):
+        if self.watermark_error:
+            raise self.watermark_error
+        return 0, self.high
+
+    def committed(self, tps, timeout=None):
+        return [TP(tp.topic, tp.partition, self.committed_offset) for tp in tps]
 
 
 class FakeProducer:

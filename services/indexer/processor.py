@@ -13,12 +13,13 @@ For each batch:
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from services.indexer.chunking import embedding_input, split_text
 from services.indexer.errors import StoreError
 from services.indexer.events import ChangeEvent, Chunk
+from services.indexer.metrics import STAGE_SECONDS
 
 
 class ChunkStore(Protocol):
@@ -51,6 +52,7 @@ class BatchResult:
     deleted: int = 0
     chunks: int = 0
     max_lag_ms: float = 0.0  # commit in Postgres -> written to both stores (excludes op=r)
+    lags_ms: list[float] = field(default_factory=list)  # the same, per event (freshness metric)
 
 
 def to_chunks(event: ChangeEvent) -> list[Chunk]:
@@ -99,16 +101,21 @@ class BatchProcessor:
             return result
 
         chunks = [c for e in fresh if e.op != "d" for c in to_chunks(e)]
-        vectors = self.embed([embedding_input(c.title, c.text) for c in chunks]) if chunks else []
+        with STAGE_SECONDS.labels("embed").time():
+            vectors = (
+                self.embed([embedding_input(c.title, c.text) for c in chunks]) if chunks else []
+            )
         older_than = {e.doc_id: e.lsn for e in fresh}
         # Upsert then delete older chunks per store, so a store that took the new version is
         # complete even if the next store is down: no leftover chunks, no pending delete.
         for store in self.stores:
-            if chunks:
-                store.upsert(chunks, vectors)
-            store.delete_older(older_than)
+            with STAGE_SECONDS.labels(getattr(store, "name", type(store).__name__.lower())).time():
+                if chunks:
+                    store.upsert(chunks, vectors)
+                store.delete_older(older_than)
         try:
-            self.versions.put({e.doc_id: (e.lsn, e.op == "d") for e in fresh})
+            with STAGE_SECONDS.labels("versions").time():
+                self.versions.put({e.doc_id: (e.lsn, e.op == "d") for e in fresh})
         except StoreError as exc:
             if 409 in exc.statuses:
                 # Another writer is ahead and our older chunks may now cover its newer ones.
@@ -122,7 +129,6 @@ class BatchProcessor:
         result.deleted = sum(e.op == "d" for e in fresh)
         # Snapshot reads carry the read time and DLT replays the original commit time, neither
         # the time of this change (decision #7).
-        result.max_lag_ms = max(
-            (now_ms - e.ts_ms for e in fresh if e.op != "r" and not e.replayed), default=0.0
-        )
+        result.lags_ms = [now_ms - e.ts_ms for e in fresh if e.op != "r" and not e.replayed]
+        result.max_lag_ms = max(result.lags_ms, default=0.0)
         return result

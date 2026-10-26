@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 
 from services.indexer.errors import DeliveryFailed
 from services.indexer.failures import classify, describe
+from services.indexer.metrics import PARKED, PARKED_REASONS
 
 log = logging.getLogger("indexer")
 
@@ -132,6 +133,8 @@ class Parker:
             reasons = [reason for reason, _ in failed[:3]] or ["flush timeout"]
             raise DeliveryFailed(f"DLT write not acknowledged: {reasons}", permanent=permanent)
         for p in entries:
+            PARKED.labels("true" if p.doc_id in hidden else "false").inc()
+            PARKED_REASONS.labels(type(p.error).__name__).inc()
             log.warning(
                 "parked %s[%s]@%s (doc %s, lsn %s%s) in %s after %d attempt(s): %s",
                 p.msg.topic(),

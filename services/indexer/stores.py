@@ -63,6 +63,8 @@ def chunk_fields(c: Chunk) -> dict:
 
 
 class OpenSearchChunks:
+    name = "opensearch"  # the stage label in indexer_stage_seconds
+
     def __init__(self, client: OpenSearch, index: str = settings.chunks_index):
         self.client, self.index = client, index
 
@@ -105,6 +107,8 @@ class OpenSearchChunks:
 
 
 class QdrantChunks:
+    name = "qdrant"
+
     def __init__(self, client: QdrantClient, collection: str = settings.qdrant_collection):
         self.client, self.collection = client, collection
 
