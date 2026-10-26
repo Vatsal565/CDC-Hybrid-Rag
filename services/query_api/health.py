@@ -12,13 +12,18 @@ Probes run at most once per `ttl_s` (results, good or bad, are reused until then
 checks at most every `fields_every_s`.
 """
 
+import logging
 import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol
 
+from prometheus_client.core import GaugeMetricFamily
+
 from services.query_api.retrieval import StoreUnavailable
+
+log = logging.getLogger("query_api")
 
 FUTURE_TOLERANCE_S = 2.0  # a canary dated later than this can't vouch for anything
 
@@ -95,3 +100,33 @@ class Gate:
                 "check `make indexer` and `make canary`"
             )
         return None
+
+
+class GateCollector:
+    """The gate's view as metrics, probed when Prometheus scrapes (the gate reuses a probe for
+    `ttl_s`, so this costs one probe per scrape and stays live with no traffic):
+    `query_canary_age_seconds{store}` and `query_gate_serving` (1 = serving, 0 = refusing)."""
+
+    def __init__(self, gate: Gate):
+        self.gate = gate
+
+    def collect(self):
+        age = GaugeMetricFamily(
+            "query_canary_age_seconds",
+            "Age of the canary row in each store, on Postgres's clock (the freshness probe)",
+            labels=["store"],
+        )
+        serving = GaugeMetricFamily(
+            "query_gate_serving",
+            "1 while the health gate lets searches through, 0 while it refuses",
+        )
+        try:
+            state = self.gate.status()
+        except Exception as exc:  # noqa: BLE001 - a broken probe must not break /metrics
+            log.warning("gate metrics unavailable: %s", type(exc).__name__)
+            state = {"serving": False, "canary_age_s": {}}
+        for store, seconds in state["canary_age_s"].items():
+            age.add_metric([store], seconds)
+        serving.add_metric([], 1.0 if state["serving"] else 0.0)
+        yield age
+        yield serving

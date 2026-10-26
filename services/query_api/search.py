@@ -11,6 +11,7 @@ from typing import Protocol
 
 from common.auth import Caller
 from common.filters import build
+from services.query_api.metrics import RECHECK_DROPPED, STAGE
 from services.query_api.retrieval import Candidate, Retriever
 
 log = logging.getLogger("query_api")
@@ -63,11 +64,14 @@ class SearchService:
         until: datetime | None = None,
     ) -> list[Candidate]:
         """Fused candidates the caller may see according to Postgres, best first."""
-        self.gate.check()
+        with STAGE.labels("gate").time():
+            self.gate.check()
         found = self.retriever.search(query, build(caller, since, until), mode)
-        allowed = self.recheck.visible(caller, {c.hit.doc_id for c in found})
+        with STAGE.labels("recheck").time():
+            allowed = self.recheck.visible(caller, {c.hit.doc_id for c in found})
         if dropped := sorted({c.hit.doc_id for c in found} - allowed):
             # The index disagrees with Postgres: stale, hidden-but-not-yet, or a second writer.
+            RECHECK_DROPPED.inc(len(dropped))
             log.warning("recheck dropped %d docs the index offered: %s", len(dropped), dropped)
         return [c for c in found if c.hit.doc_id in allowed]
 

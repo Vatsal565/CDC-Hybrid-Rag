@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from common.filters import SearchFilter
+from services.query_api.metrics import STAGE
 
 MODES = ("hybrid", "bm25", "vector")
 
@@ -105,7 +106,7 @@ class Retriever:
             raise ValueError(f"mode must be one of {MODES}")
         jobs = {}
         if mode in ("hybrid", "bm25"):
-            jobs["bm25"] = self.pool.submit(self.keyword.search, query, flt, self.top_n)
+            jobs["bm25"] = self.pool.submit(self._bm25, query, flt)
         if mode in ("hybrid", "vector"):
             jobs["vector"] = self.pool.submit(self._vector, query, flt)
         results = {name: job.result() for name, job in jobs.items()}
@@ -114,5 +115,12 @@ class Retriever:
             results["bm25"] = [h for h in results["bm25"] if h.score >= floor]
         return rrf(results, self.rrf_k)
 
+    def _bm25(self, query: str, flt: SearchFilter) -> list[Hit]:
+        with STAGE.labels("bm25").time():
+            return self.keyword.search(query, flt, self.top_n)
+
     def _vector(self, query: str, flt: SearchFilter) -> list[Hit]:
-        return self.vector.search(self.embed_query(query), flt, self.top_n)
+        with STAGE.labels("embed").time():
+            vector = self.embed_query(query)
+        with STAGE.labels("vector").time():
+            return self.vector.search(vector, flt, self.top_n)

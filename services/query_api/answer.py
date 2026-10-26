@@ -25,6 +25,7 @@ from typing import Protocol
 
 from common.auth import Caller
 from services.query_api.llm import Reply, Streaming
+from services.query_api.metrics import STAGE
 from services.query_api.retrieval import Candidate
 from services.query_api.search import SearchService
 
@@ -187,7 +188,8 @@ class AnswerService:
         """The passages for the model: hybrid candidates the caller may see, reranked, cut."""
         found = self.search.candidates(caller, query, "hybrid", since, until)[: self.pool]
         if self.rerank is not None:
-            found = self.rerank(query, found)
+            with STAGE.labels("rerank").time():
+                found = self.rerank(query, found)
         context = found[: self.context_k]
         log.info("answer context: docs %s", [c.hit.doc_id for c in context])
         return context
@@ -212,7 +214,8 @@ class AnswerService:
     def answer(self, query: str, context: list[Candidate]) -> Answer:
         if not context:
             return Answer("not_found", None, [], None)
-        reply = self.llm.complete(build_messages(query, context))
+        with STAGE.labels("llm").time():
+            reply = self.llm.complete(build_messages(query, context))
         return self.finish(reply.text, context, reply.model)
 
     def start_stream(self, query: str, context: list[Candidate]) -> Streaming | None:
@@ -221,4 +224,5 @@ class AnswerService:
         HTTP error."""
         if not context:
             return None
-        return self.llm.stream(build_messages(query, context))
+        with STAGE.labels("llm").time():  # until the first token
+            return self.llm.stream(build_messages(query, context))

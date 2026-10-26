@@ -24,13 +24,14 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from prometheus_client import Counter, Histogram, make_asgi_app
+from prometheus_client import REGISTRY, Counter, Histogram, make_asgi_app
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from common import auth
 from common.auth import AuthError, Caller
 from common.config import settings
 from services.query_api.answer import Answer, AnswerService, citation
+from services.query_api.health import GateCollector
 from services.query_api.llm import LLMRateLimited, LLMUnavailable, build_llm, configured_callbacks
 from services.query_api.retrieval import StoreUnavailable
 from services.query_api.search import SearchService
@@ -303,6 +304,7 @@ def build() -> FastAPI:
         settings.bm25_min_ratio,
     )
     gate = Gate({"opensearch": keyword, "qdrant": vector}, recheck.now, settings.revocation_sla_s)
+    REGISTRY.register(GateCollector(gate))
     verify = partial(
         auth.verify,
         secret=secret,
