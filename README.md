@@ -13,7 +13,7 @@ Docs:
 - [Dataset](docs/dataset.md)
 - [Embedding bake-off](docs/embedding_bakeoff.md)
 
-Status: Phases 0-3 done (CDC pipeline, indexer, reliability/DLT, query API with hybrid search and security checks). Phase 4 (rerank + grounded answer) is next.
+Status: Phases 0-5 done (CDC pipeline, indexer, reliability/DLT, query API with hybrid search and security checks, rerank + grounded cited answers, observability). Phase 6 (evaluation against the stated goals) is next.
 
 ## Run it from scratch on a new machine
 
@@ -220,8 +220,10 @@ One local page that shows the whole system working, reading as any of 19 HERB em
   - Also export the matching variable for the Python services. They read environment variables, not `.env`: `set -a; source .env; set +a`.
 - **The indexer refuses to start**
   - Its message names the fix: `make reindex` for index problems, `make reset` if the database was rebuilt.
-- **Grafana and Prometheus are empty**
-  - Dashboards and metrics come in Phase 5.
+- **Grafana is empty or a panel says "no data"**
+  - Run `make observe-up` (Prometheus, Pushgateway, Grafana), then the indexer, canary and API: each panel needs its source running. Prometheus's targets page (http://localhost:9090/targets) shows which scrape is down.
+  - Recall stays "no data" until an evaluation pushes it: `python -m eval.recall --push` (all HERB questions, ~4 min) or `python scripts/search_check.py --push` (12 queries). The Pushgateway keeps it across restarts.
+  - The indexer's metrics port is `INDEXER_METRICS_PORT` (8001). Prometheus reaches the host services as `host.docker.internal`.
 
 ## Services
 
@@ -234,19 +236,21 @@ One local page that shows the whole system working, reading as any of 19 HERB em
 | Kafka Connect | http://localhost:8083 |
 | OpenSearch | http://localhost:9200 (e.g. http://localhost:9200/chunks/_count) |
 | Qdrant | http://localhost:6333/dashboard |
-| Prometheus | http://localhost:9090 |
-| Grafana | http://localhost:3000 (admin/admin) |
+| Indexer metrics | http://127.0.0.1:8001/metrics (while `make indexer` runs) |
+| Prometheus | http://localhost:9090 (alerts at `/alerts`) |
+| Pushgateway | http://localhost:9091 (holds the evaluation's recall between runs) |
+| Grafana | http://localhost:3000 (admin/admin): dashboard "CDC hybrid RAG - lag, freshness, latency, recall" |
 
 All ports bind to 127.0.0.1 only: none of the infrastructure has authentication enabled.
 
 ## Layout
 
 ```
-docker/     compose, Debezium connector image + config, Prometheus/Grafana provisioning
+docker/     compose, Debezium connector image + config, Prometheus rules, Grafana dashboard + provisioning
 db/         source schema (documents table, CHECK constraints, replica identity)
 services/   indexer (CDC -> both indexes), dlt_replayer, canary, query_api (/search)
 common/     config, auth (JWT -> caller), the one tenant/ACL filter, canary constants
 eval/       HERB caller directory, leakage suite, search check queries, embedding bake-off
-scripts/    HERB loader, smoke test, replay/reliability checks, token minting, benchmarks
+scripts/    HERB loader, smoke test, replay/reliability checks, token minting, benchmarks, dashboard generator
 tests/      unit tests (run in CI) and live tests (skip when the stack is down)
 ```
