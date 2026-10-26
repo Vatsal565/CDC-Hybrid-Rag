@@ -10,5 +10,7 @@ jobs:
       - run: pip install ruff pytest pyjwt fastapi httpx prometheus-client
       - run: ruff check .
       - run: pytest
+      - name: Check alert rules
+        run: make alerts-check
       - name: Validate compose file
         run: cp .env.example .env && docker compose -f docker/docker-compose.yml --env-file .env config -q

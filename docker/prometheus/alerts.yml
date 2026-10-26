@@ -1,0 +1,110 @@
+# Alert rules (plan Phase 5). Prometheus evaluates them and shows them at
+# http://localhost:9090/alerts; no Alertmanager runs here, so nothing is sent anywhere.
+# Tested with `make alerts-check` (promtool, docker/prometheus/alerts_test.yml).
+groups:
+  - name: pipeline
+    rules:
+      - alert: IndexerDown
+        expr: up{job="indexer"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: The indexer's metrics endpoint is not answering
+          description: Changes in Postgres are not reaching the indexes. Start `make indexer`.
+
+      - alert: ConsumerLagHigh
+        # Steady state is a few messages (the canary writes one every 10s). A backfill after
+        # `make reindex` trips this too, which is expected while it runs.
+        expr: sum(indexer_consumer_lag_messages) > 500
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The indexer is {{ $value | humanize }} messages behind"
+
+      - alert: FreshnessP95High
+        # Goal: p95 commit -> indexed under 5s (project_idea.md).
+        expr: >
+          histogram_quantile(0.95, sum by (le) (rate(indexer_freshness_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 time from commit to indexed is {{ $value | humanizeDuration }}"
+
+      - alert: CanaryAgeNearSLA
+        # The API refuses to serve at REVOCATION_SLA_S (30s); warn before it does.
+        expr: max(query_canary_age_seconds) > 20
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: "The canary is {{ $value | humanizeDuration }} old in the stalest store"
+          description: Check `make indexer` and `make canary`; an ACL revocation would be late.
+
+      - alert: QueryGateRefusing
+        expr: query_gate_serving == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: The query API is refusing searches (index behind, or a store is down)
+          description: "`curl localhost:8000/healthz` names the reason."
+
+      - alert: EventParked
+        # Each parked event is a hidden document or a change that was not applied.
+        expr: increase(indexer_parked_total[10m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value | humanize }} event(s) parked in the dead-letter topic"
+          description: "`make dlt-list`, fix the cause, then `make dlt-replay`."
+
+      - alert: DeadLetterPending
+        # Stays on until the parked records are replayed, so a restart can't hide it.
+        expr: indexer_dlt_pending_records > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value | humanize }} parked record(s) have not been replayed"
+
+      - alert: IndexerPaused
+        # Longer than the revocation SLA means an ACL change may be late.
+        expr: indexer_paused_seconds > 30
+        labels: {severity: critical}
+        annotations:
+          summary: "The indexer has been paused by an outage for {{ $value | humanizeDuration }}"
+
+      - alert: IndexDisagreesWithPostgres
+        expr: increase(query_recheck_dropped_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: The index offered documents Postgres says the caller can't see
+          description: A store is behind or a second writer exists; the re-check hid them.
+
+  - name: query
+    rules:
+      - alert: QueryErrorRateHigh
+        expr: >
+          sum(rate(query_requests_total{status=~"5.."}[5m])) / sum(rate(query_requests_total[5m]))
+          > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of queries are failing"
+
+      - alert: SearchLatencyP95High
+        expr: >
+          histogram_quantile(0.95, sum by (le) (
+            rate(query_latency_seconds_bucket{endpoint="search"}[5m]))) > 2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 /search latency is {{ $value | humanizeDuration }}"
+
+  - name: evaluation
+    rules:
+      - alert: HybridRecallLow
+        # The golden set (all 815 answerable HERB questions, `make recall`) measured 83.2% for
+        # hybrid hit@10 on 2026-10-26; this fires when a run drops 8 points under that. The
+        # 12-query search-check suite is too small to alert on.
+        expr: retrieval_recall_at_k{suite="golden", mode="hybrid", k="10"} < 0.75
+        labels: {severity: warning}
+        annotations:
+          summary: "Hybrid recall@10 is {{ $value | humanizePercentage }} on the golden set"
+          description: Something changed in chunking, embeddings, fusion or the filters; rerun `make recall` to confirm.

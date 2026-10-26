@@ -107,9 +107,18 @@ services:
 
   prometheus:
     image: prom/prometheus:v2.54.1
-    volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports: ["127.0.0.1:9090:9090"]
     extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: [pushgateway]
+
+  pushgateway:   # holds the evaluation's recall between runs (eval/publish.py)
+    image: prom/pushgateway:v1.9.0
+    command: ["--persistence.file=/pushgateway/metrics.db", "--persistence.interval=1m"]
+    ports: ["127.0.0.1:9091:9091"]
+    volumes: [pushgatewaydata:/pushgateway]   # recall survives a restart; make reset wipes it
 
   grafana:
     image: grafana/grafana:11.2.0
@@ -129,3 +138,4 @@ volumes:
   osdata:
   qdrantdata:
   grafanadata:
+  pushgatewaydata:

@@ -1,7 +1,16 @@
 global:
   scrape_interval: 5s
+  evaluation_interval: 5s
+rule_files:
+  - alerts.yml
 scrape_configs:
   - job_name: indexer
     static_configs: [{targets: ["host.docker.internal:8001"]}]
   - job_name: query_api
+    metrics_path: /metrics/   # the app mounts the endpoint as a sub-app; without the slash it redirects
     static_configs: [{targets: ["host.docker.internal:8000"]}]
+  # Results of jobs that run and exit (the evaluation's recall); see eval/publish.py. Their own
+  # labels (job=eval, suite=...) are kept rather than replaced by the gateway's.
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs: [{targets: ["pushgateway:9091"]}]

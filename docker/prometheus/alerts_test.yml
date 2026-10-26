@@ -1,0 +1,126 @@
+# promtool test rules: each alert fires on the series that should trip it and stays quiet on
+# healthy ones. Run `make alerts-check`.
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - name: a backlog that persists fires, a short one does not
+    interval: 1m
+    input_series:
+      - series: 'indexer_consumer_lag_messages{partition="0"}'
+        values: "0 900 900 900 900 900 900 900"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ConsumerLagHigh
+        exp_alerts: []   # high for only 2 minutes
+      - eval_time: 7m
+        alertname: ConsumerLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "The indexer is 900 messages behind"}
+
+  - name: freshness p95 over the 5s goal
+    interval: 1m
+    input_series:
+      # Every event lands in the 10s bucket: p95 is far over 5s.
+      - series: 'indexer_freshness_seconds_bucket{le="5"}'
+        values: "0+0x12"
+      - series: 'indexer_freshness_seconds_bucket{le="10"}'
+        values: "0+60x12"
+      - series: 'indexer_freshness_seconds_bucket{le="+Inf"}'
+        values: "0+60x12"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FreshnessP95High
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "p95 time from commit to indexed is 9.75s"}
+
+  - name: fast commits do not trip the freshness alert
+    interval: 1m
+    input_series:
+      - series: 'indexer_freshness_seconds_bucket{le="1"}'
+        values: "0+60x12"
+      - series: 'indexer_freshness_seconds_bucket{le="5"}'
+        values: "0+60x12"
+      - series: 'indexer_freshness_seconds_bucket{le="+Inf"}'
+        values: "0+60x12"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: FreshnessP95High
+        exp_alerts: []
+
+  - name: any parked event fires at once and the pending count keeps it on
+    interval: 1m
+    input_series:
+      - series: 'indexer_parked_total{hidden="true"}'
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: "indexer_dlt_pending_records"
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: EventParked
+        exp_alerts:
+          - exp_labels: {severity: critical, hidden: "true"}
+            exp_annotations:
+              summary: "1 event(s) parked in the dead-letter topic"
+              description: "`make dlt-list`, fix the cause, then `make dlt-replay`."
+      - eval_time: 18m
+        alertname: EventParked
+        exp_alerts: []   # the counter stopped moving
+      - eval_time: 18m
+        alertname: DeadLetterPending
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: {summary: "1 parked record(s) have not been replayed"}
+
+  - name: paused past the revocation SLA, and a refusing gate
+    interval: 15s
+    input_series:
+      - series: "indexer_paused_seconds"
+        values: "0 10 20 31 45"
+      - series: "query_gate_serving"
+        values: "1 1 0 0 0 0 0 0 0 0"
+      - series: 'query_canary_age_seconds{store="qdrant"}'
+        values: "2 2 25 40 55"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: IndexerPaused
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: IndexerPaused
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: {summary: "The indexer has been paused by an outage for 31s"}
+      - eval_time: 2m
+        alertname: QueryGateRefusing
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: The query API is refusing searches (index behind, or a store is down)
+              description: "`curl localhost:8000/healthz` names the reason."
+      - eval_time: 1m
+        alertname: CanaryAgeNearSLA
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The canary is 55s old in the stalest store"
+              description: Check `make indexer` and `make canary`; an ACL revocation would be late.
+
+  - name: hybrid recall below the golden-set baseline fires; the small check suite does not
+    interval: 1m
+    input_series:
+      - series: 'retrieval_recall_at_k{suite="golden", mode="hybrid", k="10"}'
+        values: "0.832 0.832 0.70 0.70"
+      - series: 'retrieval_recall_at_k{suite="search_check", mode="hybrid", k="10"}'
+        values: "0.5 0.5 0.5 0.5"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: HybridRecallLow
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: HybridRecallLow
+        exp_alerts:
+          - exp_labels: {severity: warning, suite: golden, mode: hybrid, k: "10"}
+            exp_annotations:
+              summary: "Hybrid recall@10 is 70% on the golden set"
+              description: Something changed in chunking, embeddings, fusion or the filters; rerun `make recall` to confirm.
