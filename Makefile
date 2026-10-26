@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check observe-up alerts-check alerts-drill recall
+.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check observe-up alerts-check alerts-drill recall dashboard
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -63,6 +63,8 @@ observe-up: ## start Prometheus, Pushgateway and Grafana (dashboard at http://lo
 alerts-check: ## promtool: validate the alert rules and run their unit tests (needs Docker; no stack)
 	docker run --rm --entrypoint promtool -v "$(CURDIR)/docker/prometheus:/rules:ro" prom/prometheus:v2.54.1 check rules /rules/alerts.yml
 	docker run --rm --entrypoint promtool -v "$(CURDIR)/docker/prometheus:/rules:ro" prom/prometheus:v2.54.1 test rules /rules/alerts_test.yml
+dashboard: ## regenerate docker/grafana/dashboards/pipeline.json from scripts/build_dashboard.py
+	python scripts/build_dashboard.py
 recall:    ## recall of the running API on all HERB answerable questions (needs indexer, canary, api); ARGS='--push --limit 5'
 	python -m eval.recall $(ARGS)
 alerts-drill: ## fire the parked/paused alerts with the real indexer loop on a throwaway DLT topic (needs the stack + Prometheus scraping :8002, see the script)
