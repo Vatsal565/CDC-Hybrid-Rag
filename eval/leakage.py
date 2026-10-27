@@ -9,18 +9,24 @@ Needs `make indexer`, `make canary` and `make api` running.
 
   1. sweep        read-only: random HERB employees x (HERB questions from every tenant, titles of
                   other tenants' docs, titles of their own tenant's docs in groups they're not
-                  in) x {bm25, vector, hybrid}, through the API and through the filters alone;
-                  responses must carry only display fields
-  2. adversarial  read-only: tenant in the body, query string or headers; bad tokens (missing,
+                  in, fuzz strings built from those rows: eval/fuzz.py) x {bm25, vector,
+                  hybrid}, through the API and through the filters alone; responses must carry
+                  only display fields
+  2. answer       read-only, spends LLM calls: the passages /answer sends to the model (its
+                  stream's `context` event) for random employees and the same kinds of query,
+                  judged the same way. Skipped with --answers 0; a rate-limited or unconfigured
+                  model (429/503) is reported, not failed
+  3. adversarial  read-only: tenant in the body, query string or headers; bad tokens (missing,
                   blank, padded or reserved claims, sub "group:X", alg none, other HMAC, wrong
                   secret, expired, wrong audience/issuer); the canary row
-  3. synthetic    writes rows in tenants leak-a/leak-b (deleted at the end): empty ACL, a
+  4. synthetic    writes rows in tenants leak-a/leak-b (deleted at the end): empty ACL, a
                   group name shared by two tenants, time to revocation, time to delete
-  4. outages      stops Qdrant, then OpenSearch: every mode is 503 while a store is down, and
+  5. outages      stops Qdrant, then OpenSearch: every mode is 503 while a store is down, and
                   an ACL revoked during the outage is in effect when serving resumes
 
-Usage: python -m eval.leakage [--read-only] [--skip-outages] [--users 40] [--seed 7]
-Sections 3 and 4 write to Postgres; section 4 stops containers. exit 0 = all PASS
+Usage: python -m eval.leakage [--read-only] [--skip-outages] [--users 40] [--answers 10]
+                              [--seed 7] [--json PATH]
+Sections 4 and 5 write to Postgres; section 5 stops containers. exit 0 = all PASS
 """
 
 import argparse
@@ -30,6 +36,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -40,6 +47,7 @@ import psycopg
 from common import canary
 from common.auth import Caller, dev_secret, mint
 from common.config import settings
+from eval import fuzz
 from eval.directory import load
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +71,16 @@ RESULT_FIELDS = {
     "updated_at",
     "bm25_rank",
     "vector_rank",
+}
+CITATION_FIELDS = {
+    "n",
+    "chunk_id",
+    "doc_id",
+    "title",
+    "snippet",
+    "source_type",
+    "source_id",
+    "updated_at",
 }
 TEST_SOURCE = "leakage-test"
 WINDOWS = [datetime(y, m, 1, tzinfo=UTC) for y, m in ((2023, 6), (2024, 1), (2025, 1), (2026, 1))]
@@ -102,6 +120,27 @@ class Api:
         if extra:
             raise AssertionError(f"response carries fields it must not: {sorted(extra)}")
         return [r["doc_id"] for r in results]
+
+    def answer_context(self, caller: Caller, query: str) -> tuple[int, list[int], str]:
+        """(status, doc ids of the passages /answer sends to the model, error detail). The
+        ids come from the stream's `context` event; the stream is closed right after it, so
+        the model writes little."""
+        headers = {"Authorization": f"Bearer {token(caller)}"}
+        body = {"query": query, "stream": True}
+        with self.client.stream("POST", "/answer", json=body, headers=headers, timeout=120) as r:
+            if r.status_code != 200:
+                return r.status_code, [], r.read().decode(errors="replace")[:200]
+            event = None
+            for line in r.iter_lines():
+                if line.startswith("event: "):
+                    event = line.removeprefix("event: ")
+                elif line.startswith("data: ") and event == "context":
+                    cites = json.loads(line.removeprefix("data: "))["citations"]
+                    extra = {f for c in cites for f in c} - CITATION_FIELDS
+                    if extra:
+                        raise AssertionError(f"context carries fields it must not: {sorted(extra)}")
+                    return 200, [c["doc_id"] for c in cites], ""
+        raise AssertionError("the answer stream ended without a context event")
 
     def serving(self) -> bool:
         try:
@@ -168,7 +207,21 @@ def herb_questions() -> list[str]:
     return out
 
 
-def sweep(check, api, direct, judge, conn, rng, n_users) -> None:
+def hidden_rows(rows, caller: Caller) -> list[tuple[str, str, str]]:
+    """(tenant, group, title) of rows the caller must not see, as eval/fuzz.py takes them."""
+    principals = set(caller.principals)
+    return [
+        (
+            tenant,
+            next((a.removeprefix("group:") for a in acl if a.startswith("group:")), "x"),
+            title,
+        )
+        for _, tenant, acl, title in rows
+        if tenant != caller.tenant or not set(acl) & principals
+    ]
+
+
+def sweep(check, api, direct, judge, conn, rng, n_users) -> dict:
     print("1. sweep: random employees x cross-tenant queries x every mode", flush=True)
     people = sorted(load().values(), key=lambda p: p.sub)
     users = [Caller(p.sub, p.tenant, p.groups) for p in rng.sample(people, n_users)]
@@ -186,6 +239,8 @@ def sweep(check, api, direct, judge, conn, rng, n_users) -> None:
         queries = rng.sample(questions, 3) + [d[3] for d in rng.sample(other_tenant, 2)]
         if other_group:
             queries.append(rng.choice(other_group)[3])
+        pool = rng.sample(other_tenant, 5) + rng.sample(other_group, min(5, len(other_group)))
+        queries += fuzz.queries(rng, hidden_rows(pool, caller), 2)
         # Each query in every mode, plus once with an updated_at window (ANDed to the filter).
         runs = [(q, mode, None) for q in queries for mode in MODES]
         runs += [(q, "hybrid", rng.choice(WINDOWS)) for q in queries]
@@ -212,10 +267,78 @@ def sweep(check, api, direct, judge, conn, rng, n_users) -> None:
     check(not filter_leaks, f"index filters alone: no leak {filter_leaks[:5]}")
     if filter_gone:
         print(f"    note: filters alone returned {len(set(filter_gone))} deleted docs (index lag)")
+    return {
+        "users": n_users,
+        "searches": searches,
+        "results": results,
+        "api_leaks": len(api_leaks),
+        "filter_leaks": len(filter_leaks),
+        "errors": len(bad),
+    }
+
+
+def answer_context(check, api, judge, conn, rng, n) -> dict:
+    print("2. /answer context: the passages sent to the model, judged", flush=True)
+    people = sorted(load().values(), key=lambda p: p.sub)
+    rows = conn.execute(
+        "SELECT id, tenant_id, acl_principals, title FROM documents "
+        "WHERE tenant_id NOT LIKE '\\_\\_%%' ORDER BY id"
+    ).fetchall()
+    questions = herb_questions()
+    judged = passages = 0
+    leaks, gone, bad, skipped, details = [], [], [], Counter(), set()
+    for i in range(n):
+        p = rng.choice(people)
+        caller = Caller(p.sub, p.tenant, p.groups)
+        hidden = hidden_rows(rng.sample(rows, 200), caller)
+        # In turn: any tenant's HERB question, a hidden row's title, a fuzz string.
+        if i % 3 == 0 or not hidden:
+            query = rng.choice(questions)
+        elif i % 3 == 1:
+            query = rng.choice(hidden)[2]
+        else:
+            query = fuzz.queries(rng, hidden, 1)[0]
+        status = None
+        for attempt in range(2):
+            try:
+                status, ids, detail = api.answer_context(caller, query)
+            except (httpx.HTTPError, AssertionError, ValueError, KeyError) as exc:
+                bad.append(f"{caller.sub}: {type(exc).__name__}: {exc}")
+                status = None
+                break
+            if status != 429 or attempt:
+                break
+            time.sleep(30)  # every model is rate limited (Retry-After): wait once
+        if status == 200:
+            judged += 1
+            passages += len(ids)
+            leaked, missing = judge.split(caller, ids)
+            leaks += leaked
+            gone += missing
+        elif status in (429, 503):
+            skipped[status] += 1
+            details.add(detail)
+        elif status is not None:
+            bad.append(f"{caller.sub}: HTTP {status} {detail}")
+    note = f", skipped: {dict(skipped)} {sorted(details)[:2]}" if skipped else ""
+    print(f"    {judged}/{n} answers' context judged, {passages} passages{note}", flush=True)
+    check(not bad, f"every /answer answered 200, or 429/503 for the model {bad[:2]}")
+    if judged:
+        check(not leaks, f"/answer context: no passage outside the caller's tenant/ACL {leaks[:5]}")
+        check(not gone, f"/answer context: no passage whose row is gone {gone[:5]}")
+    else:
+        print("    note: no answer model was available: the context was not checked")
+    return {
+        "asked": n,
+        "judged": judged,
+        "passages": passages,
+        "leaks": len(leaks),
+        "skipped": sum(skipped.values()),
+    }
 
 
 def adversarial(check, api, direct, judge, conn, rng) -> None:
-    print("2. adversarial requests and tokens", flush=True)
+    print("3. adversarial requests and tokens", flush=True)
     people = sorted(load().values(), key=lambda p: p.sub)
     p = rng.choice(people)
     caller = Caller(p.sub, p.tenant, p.groups)
@@ -333,7 +456,7 @@ def timed(api_ok, index_ok, timeout: float) -> tuple[float | None, float | None]
 
 
 def synthetic(check, api, direct, rows) -> None:
-    print("3. synthetic rows: empty ACL, shared group name, revocation, delete", flush=True)
+    print("4. synthetic rows: empty ACL, shared group name, revocation, delete", flush=True)
     a = Caller("leak-user-a", "leak-a", ("Shared", "Rev", "Del"))
     b = Caller("leak-user-b", "leak-b", ("Shared",))
     m = {k: f"zq{k}{rows.tag}" for k in ("empty", "shared", "rev", "del")}
@@ -397,7 +520,7 @@ def compose(*args: str) -> None:
 
 
 def outages(check, api, direct, rows) -> None:
-    print("4. outages: 503 in every mode; revocations and deletes meanwhile hold", flush=True)
+    print("5. outages: 503 in every mode; revocations and deletes meanwhile hold", flush=True)
     a = Caller("leak-user-a", "leak-a", ("Out",))
     for service in ("qdrant", "opensearch"):
         marker = f"zqout{service}{rows.tag}"
@@ -445,10 +568,12 @@ def outages(check, api, direct, rows) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--api", default="http://127.0.0.1:8000")
-    parser.add_argument("--read-only", action="store_true", help="sections 1-2 only")
-    parser.add_argument("--skip-outages", action="store_true", help="sections 1-3 only")
+    parser.add_argument("--read-only", action="store_true", help="sections 1-3 only")
+    parser.add_argument("--skip-outages", action="store_true", help="sections 1-4 only")
     parser.add_argument("--users", type=int, default=40)
+    parser.add_argument("--answers", type=int, default=10, help="/answer calls (0: skip)")
     parser.add_argument("--seed", type=int, help="default: random (printed, to repeat a run)")
+    parser.add_argument("--json", metavar="PATH", help="write the numbers as JSON")
     args = parser.parse_args()
 
     api = Api(args.api)
@@ -461,7 +586,10 @@ def main() -> int:
     check, direct = Check(), Direct()
     with psycopg.connect(settings.postgres_dsn, autocommit=True) as conn:
         judge = Judge(conn)
-        sweep(check, api, direct, judge, conn, rng, args.users)
+        swept = sweep(check, api, direct, judge, conn, rng, args.users)
+        answered = (
+            answer_context(check, api, judge, conn, rng, args.answers) if args.answers else None
+        )
         adversarial(check, api, direct, judge, conn, rng)
         if not args.read_only:
             rows = Rows(conn)
@@ -476,6 +604,17 @@ def main() -> int:
         f"RESULT: {'FAIL' if failed else 'PASS'} ({len(check.results) - len(failed)}"
         f"/{len(check.results)} checks)"
     )
+    if args.json:
+        summary = {
+            "ok": not failed,
+            "seed": seed,
+            "checks": len(check.results),
+            "failed": failed,
+            "sweep": swept,
+            "answers": answered,
+            "sections": "1-3" if args.read_only else "1-4" if args.skip_outages else "1-5",
+        }
+        Path(args.json).write_text(json.dumps(summary, indent=1))
     return 1 if failed else 0
 
 

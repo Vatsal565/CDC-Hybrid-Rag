@@ -28,3 +28,12 @@ def load(data_dir: Path = DATA_DIR) -> dict[str, Person]:
             if e in employees:
                 groups[e].append(f.stem)
     return {e: Person(e, employees[e]["org"], tuple(sorted(gs))) for e, gs in groups.items()}
+
+
+def team_members(people: dict[str, Person]) -> dict[str, str]:
+    """Product -> the first (lowest id) member of its team: who asks the product's questions."""
+    members: dict[str, str] = {}
+    for sub, p in sorted(people.items()):
+        for g in p.groups:
+            members.setdefault(g, sub)
+    return members

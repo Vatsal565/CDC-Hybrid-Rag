@@ -22,12 +22,16 @@ Scenarios, each checked against a model of what the indexes must hold:
   7. schema change    (live stack, needs `make indexer` running) ADD COLUMN mid-stream, then
                       DROP COLUMN; events keep flowing into both stores. Skip with
                       --skip-schema-change.
-  Both outages also briefly pause the live indexer, which resumes by itself.
+  Both outages also briefly pause the live indexer, which resumes by itself. Skip them with
+  --skip-outages: scenarios 1-4 are the DLT recovery checks `make eval` reruns (Phase 6), and
+  touch nothing but throwaway topics, indexes and consumer groups.
 
-Usage: python scripts/reliability_check.py [--skip-schema-change]   exit 0 = all PASS
+Usage: python scripts/reliability_check.py [--skip-outages] [--skip-schema-change] [--json PATH]
+exit 0 = all PASS
 """
 
 import argparse
+import json
 import logging
 import subprocess
 import sys
@@ -172,30 +176,38 @@ def compose(*args: str) -> None:
 
 
 def template_event(registry: SchemaRegistryClient) -> dict:
-    """A recent insert from the live CDC topic, as the shape for crafted events."""
+    """An insert from the live CDC topic, as the shape for crafted events: a recent one, else
+    the first one with today's columns (the topic keeps full history, so the HERB load's
+    inserts are there; the last 50 events can be only canary updates and deletes)."""
     c = Consumer(
         {"bootstrap.servers": settings.kafka_bootstrap, "group.id": f"rel-tpl-{uuid.uuid4()}"}
     )
     topic = settings.cdc_topic
-    _, high = c.get_watermark_offsets(TopicPartition(topic, 0), timeout=10)
-    c.assign([TopicPartition(topic, 0, max(high - 50, 0))])
+    low, high = c.get_watermark_offsets(TopicPartition(topic, 0), timeout=10)
     de = AvroDeserializer(registry)
     try:
-        for _ in range(200):
-            m = c.poll(1.0)
-            if m is None or m.error() or m.value() is None:
-                continue
-            v = de(m.value(), SerializationContext(topic, MessageField.VALUE))
-            if v["op"] == "c" and "source_id" in v["after"]:
-                return v
+        for start, polls in ((max(high - 50, low), 200), (low, 2000)):
+            c.assign([TopicPartition(topic, 0, start)])
+            for _ in range(polls):
+                m = c.poll(1.0)
+                if m is None or m.error():
+                    continue
+                if m.value() is not None:  # not a tombstone
+                    v = de(m.value(), SerializationContext(topic, MessageField.VALUE))
+                    if v["op"] == "c" and "source_id" in v["after"]:
+                        return v
+                if m.offset() >= high - 1:
+                    break
     finally:
         c.close()
-    raise RuntimeError("no recent insert on the CDC topic to use as a template; run make smoke")
+    raise RuntimeError("no insert on the CDC topic to use as a template; run make smoke")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--skip-outages", action="store_true", help="scenarios 1-4 (and 7)")
     parser.add_argument("--skip-schema-change", action="store_true")
+    parser.add_argument("--json", metavar="PATH", help="write the results as JSON")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="    %(levelname)s %(name)s: %(message)s")
 
@@ -207,12 +219,13 @@ def main() -> int:
         "versions_index": f"rel_versions_{suffix}",
         "collection": f"rel_chunks_{suffix}",
     }
+    registry = SchemaRegistryClient({"url": settings.schema_registry_url})
+    template = template_event(registry)  # before creating anything that needs cleaning up
     admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap})
     for f in admin.create_topics([NewTopic(t, 1, 1) for t in (topic, dlt)]).values():
         f.result()
     os_client = OpenSearch(settings.opensearch_url, timeout=60)
     qdrant = QdrantClient(url=settings.qdrant_url, timeout=60)
-    registry = SchemaRegistryClient({"url": settings.schema_registry_url})
     embedder = Embedder()
     ensure_indexes(os_client, qdrant, embedder.dims, **names)
 
@@ -249,7 +262,7 @@ def main() -> int:
         BatchProcessor(stores, versions, embedder.embed),
         parker=parker,
     )
-    source = Source(topic, registry, template_event(registry))
+    source = Source(topic, registry, template)
     check, expected = Check(), {}  # doc_id -> (body, acl) the indexes must show, or None
     replayed_to = {0: 0}
     qdrant_stopped = opensearch_stopped = False
@@ -404,75 +417,79 @@ def main() -> int:
         expected[51] = ("doc 51 v2 (persistent fault)", ("group:Rel",))
         check(not reconciled([51]), "after the fix, replay applies it: no data loss")
 
-        print("5. outage: Qdrant stopped while docs change and an ACL is narrowed", flush=True)
-        put(40, "c", "doc 40 shared with two groups", acl=("group:A", "group:B"))
-        drain()
-        parked_before, retries_before = len(dlt_records()), indexer.totals.retries
-        compose("stop", "qdrant")
-        qdrant_stopped = True
-        put(40, "u", "doc 40 shared with two groups", acl=("group:B",))  # revoke group:A
-        for d in range(3, 8):
-            put(d, "u", f"doc {d} written during the outage")
-        observed = {}
+        if not args.skip_outages:
+            print("5. outage: Qdrant stopped while docs change and an ACL is narrowed", flush=True)
+            put(40, "c", "doc 40 shared with two groups", acl=("group:A", "group:B"))
+            drain()
+            parked_before, retries_before = len(dlt_records()), indexer.totals.retries
+            compose("stop", "qdrant")
+            qdrant_stopped = True
+            put(40, "u", "doc 40 shared with two groups", acl=("group:B",))  # revoke group:A
+            for d in range(3, 8):
+                put(d, "u", f"doc {d} written during the outage")
+            observed = {}
 
-        def bring_back():
-            time.sleep(8)
-            # A separate client: the main thread's consumer is busy inside the retry loop.
-            probe = Consumer({"bootstrap.servers": settings.kafka_bootstrap, "group.id": group})
-            try:
-                tp = TopicPartition(topic, 0)
-                observed["committed"] = max(probe.committed([tp], timeout=10)[0].offset, 0)
-                observed["end"] = probe.get_watermark_offsets(tp, timeout=10)[1]
-            finally:
-                probe.close()
-            observed["parked"] = len(dlt_records())
-            compose("start", "qdrant")
+            def bring_back():
+                time.sleep(8)
+                # A separate client: the main thread's consumer is busy inside the retry loop.
+                probe = Consumer({"bootstrap.servers": settings.kafka_bootstrap, "group.id": group})
+                try:
+                    tp = TopicPartition(topic, 0)
+                    observed["committed"] = max(probe.committed([tp], timeout=10)[0].offset, 0)
+                    observed["end"] = probe.get_watermark_offsets(tp, timeout=10)[1]
+                finally:
+                    probe.close()
+                observed["parked"] = len(dlt_records())
+                compose("start", "qdrant")
 
-        restorer = threading.Thread(target=bring_back)
-        restorer.start()
-        drain(timeout=180)
-        restorer.join()
-        qdrant_stopped = opensearch_stopped = False
-        check(observed["committed"] < observed["end"], "nothing committed while Qdrant was down")
-        check(observed["parked"] == parked_before, "nothing parked because of the outage")
-        check(indexer.totals.retries > retries_before, "the indexer retried with backoff")
-        check(not reconciled([40, *range(3, 8)]), "after recovery: all changes in both stores")
-        check(
-            state(40)[1] == [("doc 40 shared with two groups", ("group:B",))],
-            "group:A revoked in Qdrant too",
-        )
+            restorer = threading.Thread(target=bring_back)
+            restorer.start()
+            drain(timeout=180)
+            restorer.join()
+            qdrant_stopped = opensearch_stopped = False
+            check(
+                observed["committed"] < observed["end"], "nothing committed while Qdrant was down"
+            )
+            check(observed["parked"] == parked_before, "nothing parked because of the outage")
+            check(indexer.totals.retries > retries_before, "the indexer retried with backoff")
+            check(not reconciled([40, *range(3, 8)]), "after recovery: all changes in both stores")
+            check(
+                state(40)[1] == [("doc 40 shared with two groups", ("group:B",))],
+                "group:A revoked in Qdrant too",
+            )
 
-        print("6. outage: OpenSearch stopped (and restarting) while docs change", flush=True)
-        parked_before, retries_before = len(dlt_records()), indexer.totals.retries
-        compose("stop", "opensearch")
-        opensearch_stopped = True
-        for d in range(8, 13):
-            put(d, "u", f"doc {d} written while OpenSearch was down")
-        observed = {}
+            print("6. outage: OpenSearch stopped (and restarting) while docs change", flush=True)
+            parked_before, retries_before = len(dlt_records()), indexer.totals.retries
+            compose("stop", "opensearch")
+            opensearch_stopped = True
+            for d in range(8, 13):
+                put(d, "u", f"doc {d} written while OpenSearch was down")
+            observed = {}
 
-        def bring_back_opensearch():
-            time.sleep(8)
-            probe = Consumer({"bootstrap.servers": settings.kafka_bootstrap, "group.id": group})
-            try:
-                tp = TopicPartition(topic, 0)
-                observed["committed"] = max(probe.committed([tp], timeout=10)[0].offset, 0)
-                observed["end"] = probe.get_watermark_offsets(tp, timeout=10)[1]
-            finally:
-                probe.close()
-            observed["parked"] = len(dlt_records())
-            compose("start", "opensearch")
+            def bring_back_opensearch():
+                time.sleep(8)
+                probe = Consumer({"bootstrap.servers": settings.kafka_bootstrap, "group.id": group})
+                try:
+                    tp = TopicPartition(topic, 0)
+                    observed["committed"] = max(probe.committed([tp], timeout=10)[0].offset, 0)
+                    observed["end"] = probe.get_watermark_offsets(tp, timeout=10)[1]
+                finally:
+                    probe.close()
+                observed["parked"] = len(dlt_records())
+                compose("start", "opensearch")
 
-        restorer = threading.Thread(target=bring_back_opensearch)
-        restorer.start()
-        drain(timeout=300)  # includes OpenSearch's restart and shard recovery
-        restorer.join()
-        opensearch_stopped = False
-        check(
-            observed["committed"] < observed["end"], "nothing committed while OpenSearch was down"
-        )
-        check(observed["parked"] == parked_before, "nothing parked because of the outage")
-        check(indexer.totals.retries > retries_before, "the indexer retried with backoff")
-        check(not reconciled(range(8, 13)), "after recovery: all changes in both stores")
+            restorer = threading.Thread(target=bring_back_opensearch)
+            restorer.start()
+            drain(timeout=300)  # includes OpenSearch's restart and shard recovery
+            restorer.join()
+            opensearch_stopped = False
+            check(
+                observed["committed"] < observed["end"],
+                "nothing committed while OpenSearch was down",
+            )
+            check(observed["parked"] == parked_before, "nothing parked because of the outage")
+            check(indexer.totals.retries > retries_before, "the indexer retried with backoff")
+            check(not reconciled(range(8, 13)), "after recovery: all changes in both stores")
 
         if not args.skip_schema_change:
             print("7. schema change mid-stream (live stack)", flush=True)
@@ -500,6 +517,16 @@ def main() -> int:
     print(
         f"RESULT: {'PASS' if passed else 'FAIL'} ({sum(ok for ok, _ in check.results)}/{len(check.results)})"
     )
+    if args.json:
+        summary = {
+            "ok": passed,
+            "checks": len(check.results),
+            "passed": sum(ok for ok, _ in check.results),
+            "failed": [label for ok, label in check.results if not ok],
+            "outages": not args.skip_outages,
+            "schema_change": not args.skip_schema_change,
+        }
+        Path(args.json).write_text(json.dumps(summary, indent=1))
     return 0 if passed else 1
 
 

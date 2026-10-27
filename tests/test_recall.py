@@ -45,3 +45,21 @@ def test_the_golden_set_is_every_answerable_question_in_a_fixed_order(tmp_path):
     assert full[0] == {"product": "A", "type": "content", "question": "A0", "cited": ["c0"]}
     every_other = recall.questions(tmp_path, every=2)  # every 2nd question of each type
     assert [q["question"] for q in every_other] == ["A0", "A2", "B1"]
+
+
+def test_identifier_kinds_also_count_toward_their_class():
+    assert recall.groups("content") == ["all", "content"]
+    assert recall.groups("exact_cust") == ["all", "exact_cust", "exact"]
+    assert recall.groups("mixed_pr") == ["all", "mixed_pr", "mixed"]
+
+
+def test_the_summary_has_hit_rates_and_mrr_per_group_and_mode():
+    first = {
+        "bm25": {"all": [1, None], "pr": [1, None]},
+        "hybrid": {"all": [3, 12], "pr": [3, 12]},
+    }
+    got = recall.summary(first)
+    assert set(got) == {"all", "pr"}
+    assert got["all"]["queries"] == 2
+    assert got["all"]["bm25"] == {"hit@5": 0.5, "hit@10": 0.5, "hit@20": 0.5, "mrr": 0.5}
+    assert got["pr"]["hybrid"]["hit@5"] == 0.5 and got["pr"]["hybrid"]["hit@20"] == 1.0

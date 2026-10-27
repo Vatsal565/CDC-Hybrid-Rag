@@ -1,6 +1,6 @@
 COMPOSE = docker compose -f docker/docker-compose.yml --env-file .env
 
-.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check observe-up alerts-check alerts-drill recall dashboard
+.PHONY: up down reset register migrate seed indexes reindex indexer canary api ui dlt-list dlt-replay reliability topics logs lint test smoke search-check leakage llm-check answer-check observe-up alerts-check alerts-drill recall dashboard eval freshness
 up:        ## start infra and register the Debezium connector
 	cp -n .env.example .env || true
 	$(COMPOSE) up -d --build
@@ -67,5 +67,9 @@ dashboard: ## regenerate docker/grafana/dashboards/pipeline.json from scripts/bu
 	python scripts/build_dashboard.py
 recall:    ## recall of the running API on all HERB answerable questions (needs indexer, canary, api); ARGS='--push --limit 5'
 	python -m eval.recall $(ARGS)
+eval:      ## Phase 6: freshness, recall, isolation and DLQ recovery in one table (needs indexer, canary, api). ARGS='--quick' / '--full' (full STOPS Qdrant/OpenSearch: ask first)
+	python -m eval.run $(ARGS)
+freshness: ## Phase 6 freshness benchmark alone: rows at a steady rate, commit -> searchable p50/p95/p99 (ARGS='--rows 200 --rate 10')
+	python -m eval.freshness $(ARGS)
 alerts-drill: ## fire the parked/paused alerts with the real indexer loop on a throwaway DLT topic (needs the stack + Prometheus scraping :8002, see the script)
 	python scripts/alerts_drill.py

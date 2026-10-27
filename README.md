@@ -94,6 +94,7 @@ make search-check                           # exact ids and paraphrases through 
 make answer-check                           # /answer with real models: citations map to rows the caller may see
 make llm-check                              # opt-in real calls to each configured model (spends free-tier quota)
 make leakage ARGS=--read-only               # tenant/ACL leakage sweep, judged by Postgres (no writes)
+make eval                                   # Phase 6: freshness, recall, isolation, DLQ recovery in one table (~12 min)
 ```
 
 - **Expected:** everything prints PASS.
@@ -106,6 +107,7 @@ Heavier checks (ask before running these on a shared stack):
 |---|---|---|
 | `make reliability` | DLT, retries and outages, on throwaway topics and indexes | Briefly stops Qdrant and OpenSearch |
 | `make leakage` | Full leakage suite | Writes test rows (then deletes them) and stops Qdrant, then OpenSearch |
+| `make eval ARGS=--full` | `make eval` plus the outage sections and the schema change | Stops Qdrant, then OpenSearch; adds and drops a column on `documents` |
 
 ### 7. Try a search
 
